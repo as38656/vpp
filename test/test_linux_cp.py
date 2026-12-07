@@ -6,7 +6,7 @@ import subprocess
 import unittest
 from ipaddress import ip_address, ip_interface
 
-from scapy.layers.inet import IP, UDP
+from scapy.layers.inet import IP, UDP, ICMP
 from scapy.layers.inet6 import IPv6, IPv6ExtHdrSegmentRouting, Raw
 from scapy.layers.l2 import Ether, ARP, Dot3, LLC
 from scapy.contrib.lacp import LACP
@@ -2033,6 +2033,47 @@ class TestLinuxCPSRv6(TestLinuxCPSRv6Base):
         self.ns_ip("-6", "route", "del", sid)
         self.wait_srv6_counts("local SID removed", 0, 0, 0)
         self.assertNotIn(sid, self.localsid_behaviors())
+
+    def test_srv6_local_dt46_ipv4_to_self(self):
+        """IPv4 from a remote VRF through End.DT46 reaches an address of VPP"""
+        sid = "fc00:0:1:40::"
+        remote_sid = "fc00:0:2:40::"
+        remote_host = "10.200.0.5"
+        self.core_route("fc00:0:2::/48")
+        self.encap_route("add", "10.200.0.0/24", remote_sid)
+        self.ns_ip(
+            "-6",
+            "route",
+            "add",
+            sid,
+            "encap",
+            "seg6local",
+            "action",
+            "End.DT46",
+            "vrftable",
+            str(self.vrf),
+            "dev",
+            "vrf100",
+        )
+        self.wait_srv6_counts("route, policy and local SID", 1, 1, 1)
+
+        echo = (
+            Ether(src=self.pg0.remote_mac, dst=self.pg0.local_mac)
+            / IPv6(src=self.pg0.remote_ip6, dst=sid)
+            / IP(src=remote_host, dst=self.pg1.local_ip4)
+            / ICMP(type="echo-request", id=7, seq=1)
+            / Raw(b"\xa5" * 32)
+        )
+        rx = self.send_and_expect(self.pg0, [echo] * 3, self.pg0)
+        for p in rx:
+            self.assertEqual(p[IPv6].dst, remote_sid)
+            self.assertEqual(p[IP].src, self.pg1.local_ip4)
+            self.assertEqual(p[IP].dst, remote_host)
+            self.assertEqual(p[ICMP].type, 0)
+
+        self.ns_ip("-6", "route", "del", sid)
+        self.ns_ip("-4", "route", "del", "10.200.0.0/24", "vrf", "vrf100")
+        self.wait_srv6_counts("route, policy and local SID removed", 0, 0, 0)
 
     def test_srv6_local_end_next_csid(self):
         """End with NEXT-C-SID shifts the C-SIDs (End.uN)"""
