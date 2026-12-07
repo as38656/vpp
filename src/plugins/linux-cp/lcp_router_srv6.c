@@ -373,7 +373,8 @@ lcp_srv6_encap_add (const lcp_nl_srv6_route_t *route, int is_replace)
 
   LCP_SRV6_DBG ("route %s: %U", is_replace ? "replace" : "add", format_lcp_nl_srv6_route, route);
 
-  flags = lcp_router_route_mk_entry_flags (RTN_UNICAST, route->table_id, route->protocol);
+  flags = lcp_router_route_mk_entry_flags (RTN_UNICAST, route->table_id, route->protocol) |
+	  FIB_ENTRY_FLAG_LOOSE_URPF_EXEMPT;
   rpaths = lcp_srv6_fib_paths (paths, route->prefix.fp_proto);
   if (is_replace)
     fib_table_entry_update (lr->fib_index, &lr->pfx, source, flags, rpaths);
