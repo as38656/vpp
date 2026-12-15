@@ -120,7 +120,7 @@ clib_sysfs_set_nr_hugepages (int numa_node, int log2_page_size, int nr)
 
   vec_dec_len (p, 1);
   p = format (p, "/hugepages/hugepages-%ukB/nr_hugepages%c", page_size, 0);
-  clib_sysfs_write ((char *) p, "%d", nr);
+  error = clib_sysfs_write ((char *) p, "%d", nr);
 
 done:
   vec_free (p);
