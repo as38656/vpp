@@ -1,7 +1,5 @@
 [Unit]
 Description=vector packet processing engine
-Wants=network-pre.target
-Before=network-pre.target
 
 [Service]
 Type=simple
