@@ -1163,6 +1163,7 @@ dpdk_config (vlib_main_t * vm, unformat_input_t * input)
   unformat_input_t sub_input;
 #ifdef __linux
   vlib_thread_main_t *tm = vlib_get_thread_main ();
+  vlib_buffer_main_t *bm = vm->buffer_main;
   uword default_hugepage_sz, x;
   u8 file_prefix = 0;
 #endif /* __linux__ */
@@ -1412,6 +1413,10 @@ dpdk_config (vlib_main_t * vm, unformat_input_t * input)
 	{
 	  clib_error_t *e;
 	  uword n_pages;
+
+	  if (x < VLIB_BUFFER_MAX_NUMA_NODES && bm->buffers_per_numa[x] == 0)
+	    continue;
+
 	  /* preallocate at least 16MB of hugepages per socket,
 	    if more is needed it is up to consumer to preallocate more */
 	  n_pages = round_pow2 ((uword) 16 << 20, default_hugepage_sz);
