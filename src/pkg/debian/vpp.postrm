@@ -1,5 +1,7 @@
 #!/bin/sh -e
 
+#DEBHELPER#
+
 # On an upgrade the NICs stay with VPP. VPP binds only the NICs it knows, so a
 # NIC bound by hand would stay unbound when the new VPP starts.
 case "$1" in

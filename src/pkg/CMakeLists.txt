@@ -61,7 +61,7 @@ foreach(f rules changelog control)
   )
 endforeach()
 
-foreach(f copyright vpp.preinst vpp.postrm vpp.postinst vpp.service)
+foreach(f copyright vpp.preinst vpp.postrm vpp.postinst vpp.maintscript vpp.service)
   file(COPY
     ${CMAKE_CURRENT_SOURCE_DIR}/debian/${f}
     DESTINATION ${VPP_BINARY_DIR}/debian
