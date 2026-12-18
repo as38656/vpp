@@ -1847,7 +1847,7 @@ class TestLinuxCPSRv6(TestLinuxCPSRv6Base):
         "}",
     ]
 
-    def encap_route(self, op, prefix, segs, family="-4"):
+    def encap_route(self, op, prefix, segs, family="-4", metric=None):
         self.ns_ip(
             family,
             "route",
@@ -1855,6 +1855,7 @@ class TestLinuxCPSRv6(TestLinuxCPSRv6Base):
             prefix,
             "vrf",
             "vrf100",
+            *(("metric", str(metric)) if metric is not None else ()),
             "encap",
             "seg6",
             "mode",
@@ -1867,6 +1868,45 @@ class TestLinuxCPSRv6(TestLinuxCPSRv6Base):
             "dev",
             "hpg0",
         )
+
+    def plain_route(self, op, prefix, metric):
+        self.ns_ip(
+            "-4",
+            "route",
+            op,
+            prefix,
+            "vrf",
+            "vrf100",
+            "metric",
+            str(metric),
+            "via",
+            self.pg1.remote_ip4,
+            "dev",
+            "hpg1",
+        )
+
+    def fib_sources(self, prefix):
+        """Paths of each FIB source of the exact entry of prefix in the VRF."""
+        out = self.vapi.cli(f"show ip fib table {self.vrf} {prefix}")
+        sources = {}
+        source = None
+        in_entry = False
+        for line in out.splitlines():
+            if not line[:1].isspace():
+                in_entry = line.startswith(f"{prefix} ")
+                source = None
+            elif in_entry and re.match(r"^  \S+ refs:", line):
+                source = line.split()[0]
+                sources[source] = []
+            elif in_entry and source is not None and "path:[" in line:
+                sources[source].append(line.strip())
+        return sources
+
+    def wait_fib_paths(self, description, prefix, source, n_paths):
+        def paths():
+            return len(self.fib_sources(prefix).get(source, []))
+
+        self.poll_for(description, paths, n_paths, timeout=5)
 
     def verify_encapsulated(self, rx, sids, inner_dst):
         for p in rx:
@@ -1996,6 +2036,124 @@ class TestLinuxCPSRv6(TestLinuxCPSRv6Base):
 
         self.ns_ip("-4", "route", "del", "10.203.0.0/24", "vrf", "vrf100")
         self.wait_srv6_counts("route removed", 0, 0, 0)
+
+    def test_srv6_encap_first_path_add(self):
+        """First SRv6 path of a prefix added without replace, as zebra adds it"""
+        self.core_route("fc00:0:2::/48")
+        for prefix, dst in (
+            ("0.0.0.0/0", "198.51.100.5"),
+            ("10.210.0.0/24", "10.210.0.5"),
+        ):
+            self.encap_route("add", prefix, "fc00:0:2:40::", metric=20)
+            self.wait_srv6_counts(f"route {prefix}", 1, 1, 0)
+            self.wait_fib_paths(f"only the SRv6 path in {prefix}", prefix, "lcp-rt", 1)
+
+            rx = self.send_and_expect(
+                self.pg1, [self.customer_packet(dst)] * 3, self.pg0
+            )
+            self.verify_encapsulated(rx, ["fc00:0:2:40::"], dst)
+
+            self.ns_ip("-4", "route", "del", prefix, "vrf", "vrf100", "metric", "20")
+            self.wait_srv6_counts(f"route {prefix} removed", 0, 0, 0)
+            self.wait_fib_paths(f"lcp-rt left {prefix}", prefix, "lcp-rt", 0)
+            self.assertNotIn("lcp-rt", self.fib_sources(prefix))
+        self.assertEqual({}, self.fib_sources("10.210.0.0/24"))
+
+    def test_srv6_encap_with_plain_route(self):
+        """SRv6 and plain routes of one prefix with different metrics"""
+        prefix = "10.211.0.0/24"
+        self.core_route("fc00:0:2::/48")
+        self.plain_route("add", prefix, 100)
+        self.wait_fib_paths("plain path", prefix, "lcp-rt", 1)
+
+        self.encap_route("add", prefix, "fc00:0:2:40::", metric=20)
+        self.wait_srv6_counts("SRv6 route", 1, 1, 0)
+        self.wait_fib_paths("plain and SRv6 paths", prefix, "lcp-rt", 2)
+        rx = self.send_and_expect(
+            self.pg1, [self.customer_packet("10.211.0.5")] * 3, self.pg0
+        )
+        self.verify_encapsulated(rx, ["fc00:0:2:40::"], "10.211.0.5")
+
+        self.ns_ip("-4", "route", "del", prefix, "vrf", "vrf100", "metric", "20")
+        self.wait_srv6_counts("SRv6 route removed", 0, 0, 0)
+        self.wait_fib_paths("plain path left", prefix, "lcp-rt", 1)
+        rx = self.send_and_expect(
+            self.pg1, [self.customer_packet("10.211.0.5")], self.pg1
+        )
+        self.assertNotIn(IPv6, rx[0])
+
+        self.encap_route("add", prefix, "fc00:0:2:40::", metric=20)
+        self.wait_srv6_counts("SRv6 route again", 1, 1, 0)
+        self.plain_route("del", prefix, 100)
+        self.wait_fib_paths("SRv6 path left", prefix, "lcp-rt", 1)
+        rx = self.send_and_expect(
+            self.pg1, [self.customer_packet("10.211.0.5")] * 3, self.pg0
+        )
+        self.verify_encapsulated(rx, ["fc00:0:2:40::"], "10.211.0.5")
+
+        self.ns_ip("-4", "route", "del", prefix, "vrf", "vrf100", "metric", "20")
+        self.wait_srv6_counts("SRv6 route removed again", 0, 0, 0)
+        self.wait_fib_paths("entry removed", prefix, "lcp-rt", 0)
+        self.assertEqual({}, self.fib_sources(prefix))
+
+    def test_srv6_encap_replaces_plain_route(self):
+        """An SRv6 route replaces the plain route of the same metric, as zebra does"""
+        prefix = "10.213.0.0/24"
+        self.core_route("fc00:0:2::/48")
+        self.plain_route("add", prefix, 20)
+        self.wait_fib_paths("plain path", prefix, "lcp-rt", 1)
+
+        self.encap_route("replace", prefix, "fc00:0:2:40::", metric=20)
+        self.wait_srv6_counts("SRv6 route", 1, 1, 0)
+        self.wait_fib_paths("only the SRv6 path", prefix, "lcp-rt", 1)
+        pkts = [self.customer_packet("10.213.0.5") for i in range(64)]
+        for i, p in enumerate(pkts):
+            p[UDP].sport = 1000 + i
+        rx = self.send_and_expect(self.pg1, pkts, self.pg0)
+        self.verify_encapsulated(rx, ["fc00:0:2:40::"], "10.213.0.5")
+
+        self.ns_ip("-4", "route", "del", prefix, "vrf", "vrf100", "metric", "20")
+        self.wait_srv6_counts("SRv6 route removed", 0, 0, 0)
+        self.wait_fib_paths("entry removed", prefix, "lcp-rt", 0)
+        self.assertEqual({}, self.fib_sources(prefix))
+
+    def test_srv6_encap_mixed_next_hops(self):
+        """A route with SRv6 and plain next hops is not synced"""
+        prefix = "10.212.0.0/24"
+        self.core_route("fc00:0:2::/48")
+        self.ns_ip(
+            "-4",
+            "route",
+            "add",
+            prefix,
+            "vrf",
+            "vrf100",
+            "nexthop",
+            "encap",
+            "seg6",
+            "mode",
+            "encap",
+            "segs",
+            "fc00:0:2:40::",
+            "via",
+            "inet6",
+            self.pg0.remote_ip6,
+            "dev",
+            "hpg0",
+            "nexthop",
+            "via",
+            self.pg1.remote_ip4,
+            "dev",
+            "hpg1",
+        )
+        self.sleep(0.5)
+        self.assertEqual((0, 0, 0), self.srv6_counts())
+        self.assertEqual({}, self.fib_sources(prefix))
+
+        self.ns_ip("-4", "route", "del", prefix, "vrf", "vrf100")
+        self.sleep(0.5)
+        self.assertEqual((0, 0, 0), self.srv6_counts())
+        self.assertEqual({}, self.fib_sources(prefix))
 
     def test_srv6_local_dt46(self):
         """End.DT46 decapsulates IPv4 and IPv6 into the VRF"""

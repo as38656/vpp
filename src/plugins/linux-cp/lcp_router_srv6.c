@@ -210,6 +210,12 @@ lcp_srv6_paths_unlock (const lcp_srv6_route_path_t *paths)
 }
 
 static int
+lcp_srv6_path_equal (const lcp_srv6_route_path_t *a, const lcp_srv6_route_path_t *b)
+{
+  return a->policy == b->policy && a->weight == b->weight && a->preference == b->preference;
+}
+
+static int
 lcp_srv6_paths_equal (const lcp_srv6_route_path_t *a, const lcp_srv6_route_path_t *b)
 {
   u32 i;
@@ -217,11 +223,39 @@ lcp_srv6_paths_equal (const lcp_srv6_route_path_t *a, const lcp_srv6_route_path_
   if (vec_len (a) != vec_len (b))
     return 0;
   for (i = 0; i < vec_len (a); i++)
-    if (a[i].policy != b[i].policy || a[i].weight != b[i].weight ||
-	a[i].preference != b[i].preference)
+    if (!lcp_srv6_path_equal (&a[i], &b[i]))
       return 0;
 
   return 1;
+}
+
+static lcp_srv6_route_path_t *
+lcp_srv6_paths_minus (const lcp_srv6_route_path_t *a, const lcp_srv6_route_path_t *b)
+{
+  const lcp_srv6_route_path_t *path;
+  lcp_srv6_route_path_t *out = NULL;
+  uword *used = NULL;
+  u32 i;
+
+  vec_foreach (path, a)
+    {
+      int found = 0;
+
+      vec_foreach_index (i, b)
+	{
+	  if (!clib_bitmap_get (used, i) && lcp_srv6_path_equal (path, &b[i]))
+	    {
+	      used = clib_bitmap_set (used, i, 1);
+	      found = 1;
+	      break;
+	    }
+	}
+      if (!found)
+	vec_add1 (out, *path);
+    }
+
+  clib_bitmap_free (used);
+  return out;
 }
 
 static fib_route_path_t *
@@ -249,9 +283,27 @@ lcp_srv6_fib_paths (const lcp_srv6_route_path_t *paths, fib_protocol_t fproto)
   return rpaths;
 }
 
-/* Remove the paths from the FIB entry and drop their policies */
 static void
-lcp_srv6_route_remove_paths (lcp_srv6_route_t *lr, lcp_srv6_route_path_t *paths)
+lcp_srv6_fib_add (lcp_srv6_route_t *lr, fib_entry_flag_t flags, const lcp_srv6_route_path_t *paths)
+{
+  fib_route_path_t *rpaths;
+  fib_node_index_t fei;
+
+  if (0 == vec_len (paths))
+    return;
+
+  rpaths = lcp_srv6_fib_paths (paths, lr->pfx.fp_proto);
+  fei = fib_table_lookup_exact_match (lr->fib_index, &lr->pfx);
+  if (FIB_NODE_INDEX_INVALID != fei && fib_entry_is_sourced (fei, lr->source))
+    /* If a plain route added the source first, its flags stay and LOOSE_URPF_EXEMPT is not set */
+    fib_table_entry_path_add2 (lr->fib_index, &lr->pfx, lr->source, flags, rpaths);
+  else
+    fib_table_entry_update (lr->fib_index, &lr->pfx, lr->source, flags, rpaths);
+  vec_free (rpaths);
+}
+
+static void
+lcp_srv6_fib_remove (lcp_srv6_route_t *lr, const lcp_srv6_route_path_t *paths)
 {
   fib_route_path_t *rpaths;
 
@@ -261,6 +313,13 @@ lcp_srv6_route_remove_paths (lcp_srv6_route_t *lr, lcp_srv6_route_path_t *paths)
   rpaths = lcp_srv6_fib_paths (paths, lr->pfx.fp_proto);
   fib_table_entry_path_remove2 (lr->fib_index, &lr->pfx, lr->source, rpaths);
   vec_free (rpaths);
+}
+
+/* Remove the paths from the FIB entry and drop their policies */
+static void
+lcp_srv6_route_remove_paths (lcp_srv6_route_t *lr, lcp_srv6_route_path_t *paths)
+{
+  lcp_srv6_fib_remove (lr, paths);
   lcp_srv6_paths_unlock (paths);
 }
 
@@ -308,12 +367,53 @@ lcp_srv6_route_create (const lcp_nl_srv6_route_t *route, fib_source_t source)
 }
 
 static void
+lcp_srv6_route_add_paths (lcp_srv6_route_t *lr, fib_entry_flag_t flags,
+			  lcp_srv6_route_path_t *paths)
+{
+  lcp_srv6_fib_add (lr, flags, paths);
+  vec_append (lr->paths, paths);
+  vec_free (paths);
+}
+
+static void
+lcp_srv6_route_replace_paths (lcp_srv6_route_t *lr, fib_entry_flag_t flags,
+			      lcp_srv6_route_path_t *paths)
+{
+  fib_route_path_t *rpaths;
+
+  rpaths = lcp_srv6_fib_paths (paths, lr->pfx.fp_proto);
+  fib_table_entry_update (lr->fib_index, &lr->pfx, lr->source, flags, rpaths);
+  vec_free (rpaths);
+
+  lcp_srv6_paths_unlock (lr->paths);
+  vec_free (lr->paths);
+  lr->paths = paths;
+}
+
+static void
+lcp_srv6_route_resync_paths (lcp_srv6_route_t *lr, fib_entry_flag_t flags,
+			     lcp_srv6_route_path_t *paths)
+{
+  lcp_srv6_route_path_t *added, *removed;
+
+  added = lcp_srv6_paths_minus (paths, lr->paths);
+  removed = lcp_srv6_paths_minus (lr->paths, paths);
+  lcp_srv6_fib_add (lr, flags, added);
+  lcp_srv6_fib_remove (lr, removed);
+  vec_free (added);
+  vec_free (removed);
+
+  lcp_srv6_paths_unlock (lr->paths);
+  vec_free (lr->paths);
+  lr->paths = paths;
+}
+
+static void
 lcp_srv6_encap_add (const lcp_nl_srv6_route_t *route, int is_replace)
 {
   lcp_srv6_main_t *lsm = &lcp_srv6_main;
-  lcp_srv6_route_path_t *paths = NULL, *old_paths;
+  lcp_srv6_route_path_t *paths = NULL;
   const lcp_nl_srv6_encap_t *e;
-  fib_route_path_t *rpaths;
   fib_entry_flag_t flags;
   fib_source_t source;
   lcp_srv6_route_t *lr;
@@ -357,10 +457,7 @@ lcp_srv6_encap_add (const lcp_nl_srv6_route_t *route, int is_replace)
 
   if (!lr)
     lr = lcp_srv6_route_create (route, source);
-  else if (lr->stale)
-    /* the dump of a resync has the whole state of the prefix */
-    is_replace = 1;
-  else if (is_replace && lcp_srv6_paths_equal (lr->paths, paths))
+  else if (!lr->stale && is_replace && lcp_srv6_paths_equal (lr->paths, paths))
     {
       /*
        * The kernel replaces every route of a nexthop object when the object
@@ -371,29 +468,17 @@ lcp_srv6_encap_add (const lcp_nl_srv6_route_t *route, int is_replace)
       return;
     }
 
-  LCP_SRV6_DBG ("route %s: %U", is_replace ? "replace" : "add", format_lcp_nl_srv6_route, route);
+  LCP_SRV6_DBG ("route %s: %U", lr->stale ? "resync" : (is_replace ? "replace" : "add"),
+		format_lcp_nl_srv6_route, route);
 
   flags = lcp_router_route_mk_entry_flags (RTN_UNICAST, route->table_id, route->protocol) |
 	  FIB_ENTRY_FLAG_LOOSE_URPF_EXEMPT;
-  rpaths = lcp_srv6_fib_paths (paths, route->prefix.fp_proto);
-  if (is_replace)
-    fib_table_entry_update (lr->fib_index, &lr->pfx, source, flags, rpaths);
+  if (lr->stale)
+    lcp_srv6_route_resync_paths (lr, flags, paths);
+  else if (is_replace)
+    lcp_srv6_route_replace_paths (lr, flags, paths);
   else
-    fib_table_entry_path_add2 (lr->fib_index, &lr->pfx, source, flags, rpaths);
-  vec_free (rpaths);
-
-  if (is_replace)
-    {
-      old_paths = lr->paths;
-      lr->paths = paths;
-      lcp_srv6_paths_unlock (old_paths);
-      vec_free (old_paths);
-    }
-  else
-    {
-      vec_append (lr->paths, paths);
-      vec_free (paths);
-    }
+    lcp_srv6_route_add_paths (lr, flags, paths);
   lr->stale = 0;
 }
 
