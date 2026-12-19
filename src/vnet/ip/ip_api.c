@@ -18,6 +18,7 @@
 #include <vnet/ip/ip_punt_drop.h>
 #include <vnet/ip/ip_types_api.h>
 #include <vnet/ip/ip_path_mtu.h>
+#include <vnet/ip/ip_icmp_error_source.h>
 #include <vnet/fib/fib_table.h>
 #include <vnet/fib/fib_api.h>
 #include <vnet/ethernet/arp_packet.h>
@@ -2130,6 +2131,61 @@ vl_api_ip_path_mtu_get_t_handler (vl_api_ip_path_mtu_get_t *mp)
   REPLY_AND_DETAILS_MACRO (
     VL_API_IP_PATH_MTU_GET_REPLY, ip_pmtu_pool,
     ({ send_ip_path_mtu_details (cursor, rp, mp->context); }));
+}
+
+static void
+vl_api_ip_icmp_error_source_add_del_t_handler (vl_api_ip_icmp_error_source_add_del_t *mp)
+{
+  vl_api_ip_icmp_error_source_add_del_reply_t *rmp;
+  ip_address_t address;
+  u32 table_id = ntohl (mp->table_id);
+  int rv;
+
+  ip_address_decode2 (&mp->address, &address);
+
+  rv = mp->is_add ? ip_icmp_error_source_add (table_id, &address) :
+		    ip_icmp_error_source_del (table_id, &address);
+
+  REPLY_MACRO (VL_API_IP_ICMP_ERROR_SOURCE_ADD_DEL_REPLY);
+}
+
+typedef struct ip_icmp_error_source_dump_ctx_t_
+{
+  vl_api_registration_t *rp;
+  u32 context;
+} ip_icmp_error_source_dump_ctx_t;
+
+static walk_rc_t
+send_ip_icmp_error_source_details (u32 table_id, const ip_address_t *address, void *arg)
+{
+  ip_icmp_error_source_dump_ctx_t *ctx = arg;
+  vl_api_ip_icmp_error_source_details_t *rmp;
+  vl_api_registration_t *rp = ctx->rp;
+  u32 context = ctx->context;
+
+  REPLY_MACRO_DETAILS4 (VL_API_IP_ICMP_ERROR_SOURCE_DETAILS, rp, context, ({
+			  rmp->table_id = htonl (table_id);
+			  ip_address_encode2 (address, &rmp->address);
+			}));
+  return WALK_CONTINUE;
+}
+
+static void
+vl_api_ip_icmp_error_source_dump_t_handler (vl_api_ip_icmp_error_source_dump_t *mp)
+{
+  ip_icmp_error_source_dump_ctx_t ctx = {
+    .context = mp->context,
+  };
+  ip_address_family_t af;
+
+  ctx.rp = vl_api_client_index_to_registration (mp->client_index);
+  if (ctx.rp == NULL)
+    return;
+
+  if (ip_address_family_decode (mp->af, &af) != 0)
+    return;
+
+  ip_icmp_error_source_walk (af, send_ip_icmp_error_source_details, &ctx);
 }
 
 #include <vnet/ip/ip.api.c>

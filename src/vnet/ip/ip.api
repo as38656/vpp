@@ -20,7 +20,7 @@
     called through a shared memory interface.
 */
 
-option version = "3.2.0";
+option version = "3.3.0";
 
 import "vnet/interface_types.api";
 import "vnet/fib/fib_types.api";
@@ -972,6 +972,29 @@ autoreply define ip_path_mtu_replace_end
   u32 context;
 };
 
+autoreply define ip_icmp_error_source_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 table_id;
+  vl_api_address_t address;
+};
+
+define ip_icmp_error_source_dump
+{
+  u32 client_index;
+  u32 context;
+  vl_api_address_family_t af;
+};
+
+define ip_icmp_error_source_details
+{
+  u32 context;
+  u32 table_id;
+  vl_api_address_t address;
+};
+
 counters ip_frag {
   none {
     severity info;
@@ -1590,6 +1613,12 @@ counters icmp4 {
     units "packets";
     description "error message dropped";
   };
+  no_source {
+    severity error;
+    type counter64;
+    units "packets";
+    description "no source address for ICMP error";
+  };
 };
 
 counters icmp6 {
@@ -1742,6 +1771,12 @@ counters icmp6 {
     type counter64;
     units "packets";
     description "error message dropped";
+  };
+  no_source {
+    severity error;
+    type counter64;
+    units "packets";
+    description "no source address for ICMP error";
   };
   alloc_failure {
     severity error;

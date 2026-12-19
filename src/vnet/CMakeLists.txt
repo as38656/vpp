@@ -102,6 +102,7 @@ list(APPEND VNET_HEADERS
   format_fns.h
   ip/ip_format_fns.h
   ip/ip_sas.h
+  ip/ip_icmp_error_source.h
   ip/vtep.h
   ethernet/ethernet_format_fns.h
   ethernet/ethernet_types_api.h
@@ -386,6 +387,7 @@ list(APPEND VNET_SOURCES
   ip/punt_node.c
   ip/vtep.c
   ip/ip_sas.c
+  ip/ip_icmp_error_source.c
 )
 
 list(APPEND VNET_MULTIARCH_SOURCES

@@ -8,7 +8,7 @@
 #include <vlib/vlib.h>
 #include <vnet/ip/ip.h>
 #include <vnet/pg/pg.h>
-#include <vnet/ip/ip_sas.h>
+#include <vnet/ip/ip_icmp_error_source.h>
 #include <vnet/util/throttle.h>
 
 /** ICMP throttling */
@@ -306,12 +306,12 @@ ip4_icmp_error (vlib_main_t * vm,
 	  out_ip0->ttl = 0xff;
 	  out_ip0->protocol = IP_PROTOCOL_ICMP;
 	  out_ip0->dst_address = ip0->src_address;
-	  /* Prefer a source address from "offending interface" */
-	  if (!ip4_sas_by_sw_if_index (sw_if_index0, &out_ip0->dst_address,
-				       &out_ip0->src_address))
-	    { /* interface has no IP4 address - should not happen */
+	  if (!ip4_icmp_error_source_select (
+		sw_if_index0, ip_icmp_error_fib_index (ip4_main.fib_index_by_sw_if_index, p0),
+		&out_ip0->dst_address, &out_ip0->src_address))
+	    {
 	      next0 = IP4_ICMP_ERROR_NEXT_DROP;
-	      error0 = ICMP4_ERROR_DROP;
+	      error0 = ICMP4_ERROR_NO_SOURCE;
 	    }
 
 	  out_ip0->checksum = ip4_header_checksum (out_ip0);
