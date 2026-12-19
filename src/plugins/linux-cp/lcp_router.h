@@ -43,4 +43,8 @@ extern fib_entry_flag_t lcp_router_route_mk_entry_flags (u8 rtype, int table_id,
  */
 extern void lcp_router_srv6_route_replaced (u32 table_id, const fib_prefix_t *pfx);
 
+typedef void (*lcp_router_table_walk_cb_t) (u32 fib_index, fib_protocol_t fproto, void *ctx);
+
+extern void lcp_router_table_walk (lcp_router_table_walk_cb_t cb, void *ctx);
+
 #endif /* __LCP_ROUTER_H__ */

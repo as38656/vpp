@@ -18,6 +18,8 @@
 #include <linux/rtnetlink.h>
 
 #include <vlib/vlib.h>
+#include <vnet/fib/fib_path.h>
+#include <vnet/fib/fib_path_list.h>
 #include <vnet/fib/fib_table.h>
 #include <vnet/srv6/sr.h>
 
@@ -44,6 +46,7 @@ typedef struct lcp_srv6_policy_t_
 typedef struct lcp_srv6_route_path_t_
 {
   index_t policy;
+  dpo_id_t dpo;
   u8 weight;
   u8 preference;
 } lcp_srv6_route_path_t;
@@ -56,6 +59,7 @@ typedef struct lcp_srv6_route_t_
   u32 fib_index;
   fib_source_t source;
   lcp_srv6_route_path_t *paths;
+  fib_entry_flag_t flags;
   u8 stale;
 } lcp_srv6_route_t;
 
@@ -88,6 +92,9 @@ typedef struct lcp_srv6_main_t_
 
   lcp_srv6_localsid_t *localsids;
   mhash_t localsid_by_key;
+
+  u32 n_repaired_paths;
+  u32 n_removed_orphans;
 
   vlib_log_class_t logger;
 } lcp_srv6_main_t;
@@ -125,6 +132,14 @@ lcp_srv6_sr_policy (index_t policy)
   uword *p = mhash_get (&sr_main.sr_policies_index_hash, &lp->bsid);
 
   return pool_elt_at_index (sr_main.sr_policies, p[0]);
+}
+
+static void
+lcp_srv6_path_set_dpo (lcp_srv6_route_path_t *path, fib_protocol_t fproto)
+{
+  ip6_sr_policy_t *sp = lcp_srv6_sr_policy (path->policy);
+
+  path->dpo = (fproto == FIB_PROTOCOL_IP4) ? sp->ip4_dpo : sp->ip6_dpo;
 }
 
 static index_t
@@ -258,6 +273,20 @@ lcp_srv6_paths_minus (const lcp_srv6_route_path_t *a, const lcp_srv6_route_path_
   return out;
 }
 
+static void
+lcp_srv6_fib_path (const lcp_srv6_route_path_t *path, fib_protocol_t fproto,
+		   fib_route_path_t *rpath)
+{
+  clib_memset (rpath, 0, sizeof (*rpath));
+  rpath->frp_proto = fib_proto_to_dpo (fproto);
+  rpath->frp_flags = FIB_ROUTE_PATH_EXCLUSIVE;
+  rpath->frp_sw_if_index = ~0;
+  rpath->frp_fib_index = ~0;
+  rpath->frp_weight = path->weight;
+  rpath->frp_preference = path->preference;
+  rpath->dpo = path->dpo;
+}
+
 static fib_route_path_t *
 lcp_srv6_fib_paths (const lcp_srv6_route_path_t *paths, fib_protocol_t fproto)
 {
@@ -266,21 +295,50 @@ lcp_srv6_fib_paths (const lcp_srv6_route_path_t *paths, fib_protocol_t fproto)
 
   vec_foreach (path, paths)
     {
-      ip6_sr_policy_t *sp = lcp_srv6_sr_policy (path->policy);
-
       vec_add2 (rpaths, rpath, 1);
-      clib_memset (rpath, 0, sizeof (*rpath));
-      rpath->frp_proto = fib_proto_to_dpo (fproto);
-      rpath->frp_flags = FIB_ROUTE_PATH_EXCLUSIVE;
-      rpath->frp_sw_if_index = ~0;
-      rpath->frp_fib_index = ~0;
-      rpath->frp_weight = path->weight;
-      rpath->frp_preference = path->preference;
-      /* fib_path_create reads the exclusive DPO from dpo, not from frp_dpo */
-      rpath->dpo = (fproto == FIB_PROTOCOL_IP4) ? sp->ip4_dpo : sp->ip6_dpo;
+      lcp_srv6_fib_path (path, fproto, rpath);
     }
 
   return rpaths;
+}
+
+static int
+lcp_srv6_fib_has_path (const lcp_srv6_route_t *lr, const lcp_srv6_route_path_t *path)
+{
+  fib_route_path_t rpath;
+  fib_node_index_t fei;
+
+  fei = fib_table_lookup_exact_match (lr->fib_index, &lr->pfx);
+  if (FIB_NODE_INDEX_INVALID == fei || !fib_entry_is_sourced (fei, lr->source))
+    return 0;
+
+  lcp_srv6_fib_path (path, lr->pfx.fp_proto, &rpath);
+
+  return ~0 !=
+	 fib_path_list_find_rpath (fib_entry_get_path_list_for_source (fei, lr->source), &rpath);
+}
+
+static lcp_srv6_route_path_t *
+lcp_srv6_route_missing_paths (const lcp_srv6_route_t *lr)
+{
+  const lcp_srv6_route_path_t *path;
+  lcp_srv6_route_path_t *missing = NULL;
+
+  vec_foreach (path, lr->paths)
+    if (!lcp_srv6_fib_has_path (lr, path))
+      vec_add1 (missing, *path);
+
+  return missing;
+}
+
+static u32
+lcp_srv6_route_n_missing (const lcp_srv6_route_t *lr)
+{
+  lcp_srv6_route_path_t *missing = lcp_srv6_route_missing_paths (lr);
+  u32 n = vec_len (missing);
+
+  vec_free (missing);
+  return n;
 }
 
 static void
@@ -394,13 +452,11 @@ static void
 lcp_srv6_route_resync_paths (lcp_srv6_route_t *lr, fib_entry_flag_t flags,
 			     lcp_srv6_route_path_t *paths)
 {
-  lcp_srv6_route_path_t *added, *removed;
+  lcp_srv6_route_path_t *removed;
 
-  added = lcp_srv6_paths_minus (paths, lr->paths);
   removed = lcp_srv6_paths_minus (lr->paths, paths);
-  lcp_srv6_fib_add (lr, flags, added);
+  lcp_srv6_fib_add (lr, flags, paths);
   lcp_srv6_fib_remove (lr, removed);
-  vec_free (added);
   vec_free (removed);
 
   lcp_srv6_paths_unlock (lr->paths);
@@ -441,6 +497,7 @@ lcp_srv6_encap_add (const lcp_nl_srv6_route_t *route, int is_replace)
 	  vec_free (paths);
 	  return;
 	}
+      lcp_srv6_path_set_dpo (&path, route->prefix.fp_proto);
       vec_add1 (paths, path);
     }
 
@@ -457,7 +514,8 @@ lcp_srv6_encap_add (const lcp_nl_srv6_route_t *route, int is_replace)
 
   if (!lr)
     lr = lcp_srv6_route_create (route, source);
-  else if (!lr->stale && is_replace && lcp_srv6_paths_equal (lr->paths, paths))
+  else if (!lr->stale && is_replace && lcp_srv6_paths_equal (lr->paths, paths) &&
+	   0 == lcp_srv6_route_n_missing (lr))
     {
       /*
        * The kernel replaces every route of a nexthop object when the object
@@ -473,6 +531,7 @@ lcp_srv6_encap_add (const lcp_nl_srv6_route_t *route, int is_replace)
 
   flags = lcp_router_route_mk_entry_flags (RTN_UNICAST, route->table_id, route->protocol) |
 	  FIB_ENTRY_FLAG_LOOSE_URPF_EXEMPT;
+  lr->flags = flags;
   if (lr->stale)
     lcp_srv6_route_resync_paths (lr, flags, paths);
   else if (is_replace)
@@ -756,6 +815,175 @@ lcp_srv6_route_del (const lcp_nl_srv6_route_t *route)
     lcp_srv6_local_del (route);
 }
 
+typedef struct lcp_srv6_orphan_t_
+{
+  u32 fib_index;
+  fib_prefix_t pfx;
+  fib_source_t source;
+  fib_route_path_t rpath;
+} lcp_srv6_orphan_t;
+
+typedef struct lcp_srv6_check_t_
+{
+  u32 n_missing;
+  lcp_srv6_orphan_t *orphans;
+  u32 fib_index;
+  fib_protocol_t fproto;
+  fib_node_index_t fei;
+  fib_source_t source;
+} lcp_srv6_check_t;
+
+static int
+lcp_srv6_route_owns (const lcp_srv6_route_t *lr, fib_source_t source, const dpo_id_t *dpo,
+		     u16 weight, u16 preference)
+{
+  const lcp_srv6_route_path_t *path;
+
+  if (!lr || lr->source != source)
+    return 0;
+
+  vec_foreach (path, lr->paths)
+    if (0 == dpo_cmp (&path->dpo, dpo) && path->weight == weight && path->preference == preference)
+      return 1;
+
+  return 0;
+}
+
+static fib_path_list_walk_rc_t
+lcp_srv6_check_path (fib_node_index_t pl_index, fib_node_index_t path_index, void *arg)
+{
+  lcp_srv6_main_t *lsm = &lcp_srv6_main;
+  lcp_srv6_check_t *ctx = arg;
+  const fib_prefix_t *pfx;
+  lcp_srv6_route_t *lr = NULL;
+  lcp_srv6_orphan_t *orphan;
+  dpo_id_t dpo = DPO_INVALID;
+  lcp_srv6_key_t key;
+  u16 weight, preference;
+  uword *p;
+
+  if (!fib_path_is_exclusive (path_index))
+    return FIB_PATH_LIST_WALK_CONTINUE;
+
+  pfx = fib_entry_get_prefix (ctx->fei);
+  lcp_srv6_mk_key (&key, fib_table_get_table_id (ctx->fib_index, ctx->fproto), pfx);
+  p = mhash_get (&lsm->route_by_key, &key);
+  if (p)
+    lr = pool_elt_at_index (lsm->routes, p[0]);
+
+  fib_path_contribute_forwarding (path_index, fib_forw_chain_type_from_fib_proto (ctx->fproto),
+				  fib_proto_to_dpo (ctx->fproto), &dpo);
+  weight = fib_path_get_weight (path_index);
+  preference = fib_path_get_preference (path_index);
+
+  if (lcp_srv6_route_owns (lr, ctx->source, &dpo, weight, preference))
+    {
+      dpo_reset (&dpo);
+      return FIB_PATH_LIST_WALK_CONTINUE;
+    }
+
+  vec_add2 (ctx->orphans, orphan, 1);
+  clib_memset (orphan, 0, sizeof (*orphan));
+  orphan->fib_index = ctx->fib_index;
+  orphan->pfx = *pfx;
+  orphan->source = ctx->source;
+  orphan->rpath.frp_proto = fib_path_get_proto (path_index);
+  orphan->rpath.frp_flags = FIB_ROUTE_PATH_EXCLUSIVE;
+  orphan->rpath.frp_sw_if_index = ~0;
+  orphan->rpath.frp_fib_index = ~0;
+  orphan->rpath.frp_weight = weight;
+  orphan->rpath.frp_preference = preference;
+  orphan->rpath.dpo = dpo;
+
+  return FIB_PATH_LIST_WALK_CONTINUE;
+}
+
+static fib_table_walk_rc_t
+lcp_srv6_check_entry (fib_node_index_t fei, void *arg)
+{
+  lcp_srv6_check_t *ctx = arg;
+  fib_source_t sources[] = {
+    lcp_router_proto_fib_source (RTPROT_STATIC),
+    lcp_router_proto_fib_source (RTPROT_BGP),
+  };
+  u32 i;
+
+  ctx->fei = fei;
+  for (i = 0; i < ARRAY_LEN (sources); i++)
+    {
+      if (!fib_entry_is_sourced (fei, sources[i]))
+	continue;
+      ctx->source = sources[i];
+      fib_path_list_walk (fib_entry_get_path_list_for_source (fei, sources[i]), lcp_srv6_check_path,
+			  ctx);
+    }
+
+  return FIB_TABLE_WALK_CONTINUE;
+}
+
+static void
+lcp_srv6_check_table (u32 fib_index, fib_protocol_t fproto, void *arg)
+{
+  lcp_srv6_check_t *ctx = arg;
+
+  ctx->fib_index = fib_index;
+  ctx->fproto = fproto;
+  fib_table_walk (fib_index, fproto, lcp_srv6_check_entry, ctx);
+}
+
+static void
+lcp_srv6_check (lcp_srv6_check_t *ctx, int repair)
+{
+  lcp_srv6_main_t *lsm = &lcp_srv6_main;
+  lcp_srv6_orphan_t *orphan;
+  lcp_srv6_route_t *lr;
+
+  clib_memset (ctx, 0, sizeof (*ctx));
+
+  pool_foreach (lr, lsm->routes)
+    {
+      lcp_srv6_route_path_t *missing = lcp_srv6_route_missing_paths (lr);
+
+      ctx->n_missing += vec_len (missing);
+      if (repair)
+	lcp_srv6_fib_add (lr, lr->flags, missing);
+      vec_free (missing);
+    }
+
+  lcp_router_table_walk (lcp_srv6_check_table, ctx);
+
+  vec_foreach (orphan, ctx->orphans)
+    {
+      if (repair)
+	{
+	  fib_route_path_t *rpaths = NULL;
+
+	  vec_add1 (rpaths, orphan->rpath);
+	  fib_table_entry_path_remove2 (orphan->fib_index, &orphan->pfx, orphan->source, rpaths);
+	  vec_free (rpaths);
+	}
+      dpo_reset (&orphan->rpath.dpo);
+    }
+
+  if (repair)
+    {
+      lsm->n_repaired_paths += ctx->n_missing;
+      lsm->n_removed_orphans += vec_len (ctx->orphans);
+    }
+}
+
+static void
+lcp_srv6_repair (void)
+{
+  lcp_srv6_check_t ctx;
+
+  lcp_srv6_check (&ctx, 1);
+  if (ctx.n_missing || vec_len (ctx.orphans))
+    LCP_SRV6_ERROR ("FIB repaired: %u SRv6 paths were missing, %u exclusive paths had no route",
+		    ctx.n_missing, vec_len (ctx.orphans));
+  vec_free (ctx.orphans);
+}
+
 static void
 lcp_srv6_route_sync_begin (void)
 {
@@ -798,6 +1026,8 @@ lcp_srv6_route_sync_end (void)
     lcp_srv6_localsid_delete (pool_elt_at_index (lsm->localsids, *index));
   vec_free (stale);
 
+  lcp_srv6_repair ();
+
   LCP_SRV6_INFO ("End synchronization of SRv6 routes: %u routes and %u local SIDs",
 		 pool_elts (lsm->routes), pool_elts (lsm->localsids));
 }
@@ -813,6 +1043,7 @@ static clib_error_t *
 lcp_srv6_show (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
   lcp_srv6_main_t *lsm = &lcp_srv6_main;
+  lcp_srv6_check_t check;
   lcp_srv6_localsid_t *ls;
   lcp_srv6_policy_t *lp;
 
@@ -823,6 +1054,12 @@ lcp_srv6_show (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd
     vlib_cli_output (vm, "encap-source %U", format_ip6_address, &lsm->encap_source);
   vlib_cli_output (vm, "%u routes, %u policies, %u local SIDs", pool_elts (lsm->routes),
 		   pool_elts (lsm->policies), pool_elts (lsm->localsids));
+  lcp_srv6_check (&check, 0);
+  vlib_cli_output (vm, "FIB check: %u SRv6 paths missing, %u exclusive paths without a route",
+		   check.n_missing, vec_len (check.orphans));
+  vlib_cli_output (vm, "FIB repairs: %u SRv6 paths added, %u exclusive paths removed",
+		   lsm->n_repaired_paths, lsm->n_removed_orphans);
+  vec_free (check.orphans);
 
   pool_foreach (lp, lsm->policies)
     vlib_cli_output (vm, "policy %U segments %U locks %u", format_ip6_address, &lp->bsid,
@@ -838,6 +1075,62 @@ VLIB_CLI_COMMAND (lcp_srv6_show_command, static) = {
   .path = "show lcp srv6",
   .short_help = "show lcp srv6",
   .function = lcp_srv6_show,
+};
+
+static clib_error_t *
+lcp_srv6_test_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  lcp_srv6_main_t *lsm = &lcp_srv6_main;
+  int fib_remove = 0, state_remove = 0;
+  u32 table_id = 254, len = ~0;
+  lcp_srv6_route_t *lr;
+  ip46_address_t addr;
+  fib_prefix_t pfx;
+
+  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (input, "fib-remove"))
+	fib_remove = 1;
+      else if (unformat (input, "state-remove"))
+	state_remove = 1;
+      else if (unformat (input, "%U/%u", unformat_ip46_address, &addr, IP46_TYPE_ANY, &len))
+	;
+      else if (unformat (input, "table %u", &table_id))
+	;
+      else
+	return clib_error_return (0, "unknown input '%U'", format_unformat_error, input);
+    }
+
+  if (fib_remove == state_remove || ~0 == len)
+    return clib_error_return (0, "test lcp srv6 <fib-remove|state-remove> <prefix> [table <id>]");
+
+  clib_memset (&pfx, 0, sizeof (pfx));
+  pfx.fp_addr = addr;
+  pfx.fp_len = len;
+  pfx.fp_proto = ip46_address_is_ip4 (&addr) ? FIB_PROTOCOL_IP4 : FIB_PROTOCOL_IP6;
+  fib_prefix_normalize (&pfx, &pfx);
+
+  lr = lcp_srv6_route_find (table_id, &pfx);
+  if (!lr)
+    return clib_error_return (0, "no SRv6 route for %U in table %u", format_fib_prefix, &pfx,
+			      table_id);
+
+  if (fib_remove)
+    lcp_srv6_fib_remove (lr, lr->paths);
+  else
+    {
+      lcp_srv6_paths_unlock (lr->paths);
+      lcp_srv6_route_free (lr);
+    }
+
+  vlib_cli_output (vm, "%u routes", pool_elts (lsm->routes));
+  return NULL;
+}
+
+VLIB_CLI_COMMAND (lcp_srv6_test_command, static) = {
+  .path = "test lcp srv6",
+  .short_help = "test lcp srv6 <fib-remove|state-remove> <prefix> [table <kernel table id>]",
+  .function = lcp_srv6_test_command_fn,
 };
 
 static clib_error_t *

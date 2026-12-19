@@ -738,6 +738,19 @@ VLIB_REGISTER_NODE (nl_route_process_node, static) = {
   .process_log2_n_stack_bytes = 17,
 };
 
+static clib_error_t *
+lcp_nl_resync_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  vlib_process_signal_event (vm, nl_route_process_node.index, NL_EVENT_ERR, 0);
+  return NULL;
+}
+
+VLIB_CLI_COMMAND (lcp_nl_resync_command, static) = {
+  .path = "lcp nl resync",
+  .short_help = "lcp nl resync",
+  .function = lcp_nl_resync_command_fn,
+};
+
 static int
 nl_route_cb (struct nl_msg *msg, void *arg)
 {

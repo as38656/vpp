@@ -1007,6 +1007,15 @@ lcp_router_table_add_or_lock (u32 id, fib_protocol_t fproto)
 }
 
 void
+lcp_router_table_walk (lcp_router_table_walk_cb_t cb, void *ctx)
+{
+  lcp_router_table_t *nlt;
+
+  pool_foreach (nlt, lcp_router_table_pool)
+    cb (nlt->nlt_fib_index, nlt->nlt_proto, ctx);
+}
+
+void
 lcp_router_table_unlock (lcp_router_table_t *nlt)
 {
   ASSERT (nlt->nlt_refs > 0);

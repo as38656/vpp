@@ -2037,6 +2037,123 @@ class TestLinuxCPSRv6(TestLinuxCPSRv6Base):
         self.ns_ip("-4", "route", "del", "10.203.0.0/24", "vrf", "vrf100")
         self.wait_srv6_counts("route removed", 0, 0, 0)
 
+    def fib_check(self):
+        """SRv6 paths missing from the FIB and exclusive paths without a route."""
+        out = self.vapi.cli("show lcp srv6")
+        m = re.search(
+            r"FIB check: (\d+) SRv6 paths missing, (\d+) exclusive paths without a route",
+            out,
+        )
+        return tuple(int(n) for n in m.groups()) if m else out
+
+    def fib_repairs(self):
+        """Paths that the end of a resync added and removed so far."""
+        out = self.vapi.cli("show lcp srv6")
+        m = re.search(
+            r"FIB repairs: (\d+) SRv6 paths added, (\d+) exclusive paths removed", out
+        )
+        return tuple(int(n) for n in m.groups()) if m else out
+
+    def resync(self):
+        """Resynchronize linux-nl with the kernel and wait until it ends."""
+
+        def n_ends():
+            return self.vapi.cli("show logging").count(
+                "End synchronization of SRv6 routes"
+            )
+
+        before = n_ends()
+        self.vapi.cli("lcp nl resync")
+        self.poll_for("resync", n_ends, before + 1, timeout=10)
+
+    def test_srv6_resync_keeps_fib(self):
+        """A resync keeps the SRv6 paths in the FIB without repairs"""
+        prefix = "10.214.0.0/24"
+        self.core_route("fc00:0:2::/48")
+        self.encap_route("add", prefix, "fc00:0:2:40::", metric=20)
+        self.wait_srv6_counts("SRv6 route", 1, 1, 0)
+        repairs = self.fib_repairs()
+
+        self.resync()
+        self.assertEqual((0, 0), self.fib_check())
+        self.assertEqual(repairs, self.fib_repairs())
+        self.wait_fib_paths("SRv6 path kept", prefix, "lcp-rt", 1)
+        rx = self.send_and_expect(
+            self.pg1, [self.customer_packet("10.214.0.5")] * 3, self.pg0
+        )
+        self.verify_encapsulated(rx, ["fc00:0:2:40::"], "10.214.0.5")
+
+        self.ns_ip("-4", "route", "del", prefix, "vrf", "vrf100", "metric", "20")
+        self.wait_srv6_counts("SRv6 route removed", 0, 0, 0)
+
+    def test_srv6_missing_fib_path(self):
+        """A path that is missing from the FIB comes back on a replace and on a resync"""
+        prefix = "10.215.0.0/24"
+        self.core_route("fc00:0:2::/48")
+        self.encap_route("add", prefix, "fc00:0:2:40::", metric=20)
+        self.wait_srv6_counts("SRv6 route", 1, 1, 0)
+
+        self.vapi.cli(f"test lcp srv6 fib-remove {prefix} table {self.vrf}")
+        self.wait_fib_paths("path removed from the FIB", prefix, "lcp-rt", 0)
+        self.assertEqual((1, 0), self.fib_check())
+
+        self.ns_ip(
+            "-4",
+            "route",
+            "replace",
+            prefix,
+            "vrf",
+            "vrf100",
+            "metric",
+            "20",
+            "encap",
+            "seg6",
+            "mode",
+            "encap",
+            "segs",
+            "fc00:0:2:40::",
+            "via",
+            "inet6",
+            self.pg0.remote_ip6,
+            "dev",
+            "hpg0",
+        )
+        self.wait_fib_paths("path back after a replace", prefix, "lcp-rt", 1)
+        self.assertEqual((0, 0), self.fib_check())
+
+        self.vapi.cli(f"test lcp srv6 fib-remove {prefix} table {self.vrf}")
+        self.wait_fib_paths("path removed again", prefix, "lcp-rt", 0)
+        self.resync()
+        self.wait_fib_paths("path back after a resync", prefix, "lcp-rt", 1)
+        self.assertEqual((0, 0), self.fib_check())
+        rx = self.send_and_expect(
+            self.pg1, [self.customer_packet("10.215.0.5")] * 3, self.pg0
+        )
+        self.verify_encapsulated(rx, ["fc00:0:2:40::"], "10.215.0.5")
+
+        self.ns_ip("-4", "route", "del", prefix, "vrf", "vrf100", "metric", "20")
+        self.wait_srv6_counts("SRv6 route removed", 0, 0, 0)
+        self.wait_fib_paths("entry removed", prefix, "lcp-rt", 0)
+
+    def test_srv6_orphan_fib_path(self):
+        """An exclusive path without a route is counted and a resync removes it"""
+        prefix = "10.216.0.0/24"
+        self.core_route("fc00:0:2::/48")
+        self.encap_route("add", prefix, "fc00:0:2:40::", metric=20)
+        self.wait_srv6_counts("SRv6 route", 1, 1, 0)
+
+        self.vapi.cli(f"test lcp srv6 state-remove {prefix} table {self.vrf}")
+        self.wait_srv6_counts("route forgotten", 0, 0, 0)
+        self.assertEqual((0, 1), self.fib_check())
+
+        self.ns_ip("-4", "route", "del", prefix, "vrf", "vrf100", "metric", "20")
+        self.wait_fib_paths("orphan stays", prefix, "lcp-rt", 1)
+
+        self.resync()
+        self.assertEqual((0, 0), self.fib_check())
+        self.wait_fib_paths("orphan removed", prefix, "lcp-rt", 0)
+        self.assertNotIn("lcp-rt", self.fib_sources(prefix))
+
     def test_srv6_encap_first_path_add(self):
         """First SRv6 path of a prefix added without replace, as zebra adds it"""
         self.core_route("fc00:0:2::/48")
