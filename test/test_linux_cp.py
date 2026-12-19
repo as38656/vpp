@@ -40,6 +40,7 @@ from template_ipsec import (
 from test_ipsec_tun_if_esp import TemplateIpsecItf4
 from config import config
 from vpp_ip_route import FibPathType
+from vpp_neighbor import find_nbr
 from vpp_papi import VppEnum
 from vpp_qemu_utils import (
     add_namespace_route,
@@ -1771,9 +1772,38 @@ class TestLinuxCPSRv6Base(TestLinuxCPNetNSBase):
         cls.pg0.config_ip6()
         cls.pg1.config_ip4()
         cls.pg1.config_ip6()
-        cls.pg0.configure_ipv6_neighbors()
-        cls.pg1.configure_ipv4_neighbors()
-        cls.pg1.configure_ipv6_neighbors()
+
+    def setUp(self):
+        super().setUp()
+        self.add_linux_neighbors()
+
+    def add_linux_neighbors(self):
+        neighbors = (
+            (self.pg0, self.pg0.remote_ip6),
+            (self.pg1, self.pg1.remote_ip4),
+            (self.pg1, self.pg1.remote_ip6),
+        )
+        for pg, ip in neighbors:
+            self.ns_ip(
+                "neigh",
+                "replace",
+                ip,
+                "lladdr",
+                pg.remote_mac,
+                "dev",
+                f"h{pg.name}",
+                "nud",
+                "permanent",
+            )
+        for pg, ip in neighbors:
+            self.poll_for(
+                f"neighbor {ip} on {pg.name} in VPP",
+                lambda: find_nbr(
+                    self, pg.sw_if_index, ip, is_static=1, mac=pg.remote_mac
+                ),
+                True,
+                timeout=5,
+            )
 
     def tearDown(self):
         # Routes that a failed test leaves would change the counts of the next test.
@@ -2087,7 +2117,7 @@ class TestLinuxCPSRv6(TestLinuxCPSRv6Base):
         self.wait_srv6_counts("SRv6 route removed", 0, 0, 0)
 
     def test_srv6_missing_fib_path(self):
-        """A path that is missing from the FIB comes back on a replace and on a resync"""
+        """A path that is missing from the FIB comes back on a replace that changes it and on a resync"""
         prefix = "10.215.0.0/24"
         self.core_route("fc00:0:2::/48")
         self.encap_route("add", prefix, "fc00:0:2:40::", metric=20)
@@ -2111,7 +2141,7 @@ class TestLinuxCPSRv6(TestLinuxCPSRv6Base):
             "mode",
             "encap",
             "segs",
-            "fc00:0:2:40::",
+            "fc00:0:2:41::",
             "via",
             "inet6",
             self.pg0.remote_ip6,
@@ -2129,7 +2159,7 @@ class TestLinuxCPSRv6(TestLinuxCPSRv6Base):
         rx = self.send_and_expect(
             self.pg1, [self.customer_packet("10.215.0.5")] * 3, self.pg0
         )
-        self.verify_encapsulated(rx, ["fc00:0:2:40::"], "10.215.0.5")
+        self.verify_encapsulated(rx, ["fc00:0:2:41::"], "10.215.0.5")
 
         self.ns_ip("-4", "route", "del", prefix, "vrf", "vrf100", "metric", "20")
         self.wait_srv6_counts("SRv6 route removed", 0, 0, 0)
