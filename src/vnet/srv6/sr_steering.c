@@ -384,15 +384,15 @@ sr_steer_policy_command_fn (vlib_main_t * vm, unformat_input_t * input,
   /* Make sure that the prefixes are clean */
   if (traffic_type == SR_STEER_IPV4)
     {
-      u32 mask =
-	(dst_mask_width ? (0xFFFFFFFFu >> (32 - dst_mask_width)) : 0);
-      prefix.ip4.as_u32 &= mask;
+      if (dst_mask_width > 32)
+	return clib_error_return (0, "Invalid IPv4 prefix length %u", dst_mask_width);
+      ip4_address_normalize (&prefix.ip4, dst_mask_width);
     }
   else if (traffic_type == SR_STEER_IPV6)
     {
-      ip6_address_t mask;
-      ip6_address_mask_from_width (&mask, dst_mask_width);
-      ip6_address_mask (&prefix.ip6, &mask);
+      if (dst_mask_width > 128)
+	return clib_error_return (0, "Invalid IPv6 prefix length %u", dst_mask_width);
+      ip6_address_normalize (&prefix.ip6, dst_mask_width);
     }
 
   rv =
