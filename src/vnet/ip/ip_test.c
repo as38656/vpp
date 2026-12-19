@@ -872,6 +872,23 @@ api_ip_path_mtu_replace_begin (vat_main_t *vam)
 }
 
 static int
+api_ip_icmp_error_source_add_del (vat_main_t *vam)
+{
+  return -1;
+}
+
+static int
+api_ip_icmp_error_source_dump (vat_main_t *vam)
+{
+  return -1;
+}
+
+static void
+vl_api_ip_icmp_error_source_details_t_handler (vl_api_ip_icmp_error_source_details_t *mp)
+{
+}
+
+static int
 api_ip_path_mtu_update (vat_main_t *vam)
 {
   return -1;

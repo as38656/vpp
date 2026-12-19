@@ -8,7 +8,7 @@
 #include <vlib/vlib.h>
 #include <vnet/ip/ip.h>
 #include <vnet/pg/pg.h>
-#include <vnet/ip/ip_sas.h>
+#include <vnet/ip/ip_icmp_error_source.h>
 #include <vnet/util/throttle.h>
 
 /** ICMP throttling */
@@ -348,12 +348,12 @@ ip6_icmp_error (vlib_main_t * vm,
 	  out_ip0->protocol = IP_PROTOCOL_ICMP6;
 	  out_ip0->hop_limit = 0xff;
 	  out_ip0->dst_address = ip0->src_address;
-	  /* Prefer a source address from "offending interface" */
-	  if (!ip6_sas_by_sw_if_index (sw_if_index0, &out_ip0->dst_address,
-				       &out_ip0->src_address))
-	    { /* interface has no IP6 address - should not happen */
+	  if (!ip6_icmp_error_source_select (
+		sw_if_index0, ip_icmp_error_fib_index (ip6_main.fib_index_by_sw_if_index, p0),
+		&out_ip0->dst_address, &out_ip0->src_address))
+	    {
 	      next0 = IP6_ICMP_ERROR_NEXT_DROP;
-	      error0 = ICMP6_ERROR_DROP;
+	      error0 = ICMP6_ERROR_NO_SOURCE;
 	    }
 
 	  /* Fill icmp header fields */
