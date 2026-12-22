@@ -6,7 +6,7 @@
 import unittest
 
 from scapy.layers.inet import ICMP, IP, UDP, IPerror
-from scapy.layers.inet6 import ICMPv6PacketTooBig, IPerror6, IPv6
+from scapy.layers.inet6 import ICMPv6PacketTooBig, ICMPv6TimeExceeded, IPerror6, IPv6
 from scapy.layers.l2 import Ether
 from scapy.packet import Raw
 
@@ -39,6 +39,8 @@ ICMP6_NODE = "ip6-icmp-error"
 NO_SOURCE = "no_source"
 UNREACH_SENT4 = "dest_unreach_sent"
 TOO_BIG_SENT6 = "packet_too_big_sent"
+TTL_EXPIRE_SENT = "ttl_expire_sent"
+SHORT_PAYLOAD_LEN = 100
 
 ADDRESS_FAMILY = VppEnum.vl_api_address_family_t
 
@@ -210,6 +212,15 @@ class TestIpIcmpErrorSource(VppTestCase):
     def inner6(self, src):
         return IPv6(src=src, dst=DST6) / self.payload(40)
 
+    def expiring4(self, src):
+        return IP(src=src, dst=DST4, ttl=1) / self.short_payload()
+
+    def expiring6(self, src):
+        return IPv6(src=src, dst=DST6, hlim=1) / self.short_payload()
+
+    def short_payload(self):
+        return UDP(sport=1234, dport=4321) / Raw(b"\x5a" * SHORT_PAYLOAD_LEN)
+
     def decapsulated(self, inner):
         return (
             Ether(src=self.underlay.remote_mac, dst=self.underlay.local_mac)
@@ -242,6 +253,21 @@ class TestIpIcmpErrorSource(VppTestCase):
         self.assertEqual(rx[IPv6].src, src)
         self.assertEqual(rx[IPv6].dst, tx_inner[IPv6].src)
         self.assertEqual(rx[ICMPv6PacketTooBig].mtu, EGRESS_MTU)
+        self.assertEqual(rx[IPerror6].src, tx_inner[IPv6].src)
+        self.assertEqual(rx[IPerror6].dst, DST6)
+
+    def verify_time_exceeded4(self, rx, tx_inner, src):
+        self.assertEqual(rx[IP].src, src)
+        self.assertEqual(rx[IP].dst, tx_inner[IP].src)
+        self.assertEqual(rx[ICMP].type, 11)
+        self.assertEqual(rx[ICMP].code, 0)
+        self.assertEqual(rx[IPerror].src, tx_inner[IP].src)
+        self.assertEqual(rx[IPerror].dst, DST4)
+
+    def verify_time_exceeded6(self, rx, tx_inner, src):
+        self.assertEqual(rx[IPv6].src, src)
+        self.assertEqual(rx[IPv6].dst, tx_inner[IPv6].src)
+        self.assertEqual(rx[ICMPv6TimeExceeded].code, 0)
         self.assertEqual(rx[IPerror6].src, tx_inner[IPv6].src)
         self.assertEqual(rx[IPerror6].dst, DST6)
 
@@ -316,6 +342,58 @@ class TestIpIcmpErrorSource(VppTestCase):
             self.sender_side, [self.on_sender_side(inner)], self.sender_side
         )[0]
         self.verify_packet_too_big(rx, inner, self.sender_side.local_ip6)
+
+    def test_ip4_ttl_expired_uses_table_source(self):
+        """IPv4 time exceeded after decap uses the source of the table"""
+        IcmpErrorSource(self, VRF, SOURCE4).add()
+        inners = [self.expiring4(s) for s in self.senders4(3)]
+        before = self.err_counter(ICMP4_NODE, TTL_EXPIRE_SENT)
+        rxs = self.send_and_expect(
+            self.underlay, [self.decapsulated(i) for i in inners], self.sender_side
+        )
+        for rx, inner in zip(sorted(rxs, key=lambda p: p[IP].dst), inners):
+            self.verify_time_exceeded4(rx, inner, SOURCE4)
+        self.assertEqual(self.err_counter(ICMP4_NODE, TTL_EXPIRE_SENT) - before, 3)
+
+    def test_ip4_ttl_expired_dropped_without_source(self):
+        """IPv4 time exceeded after decap with no source is dropped"""
+        inners = [self.expiring4(s) for s in self.senders4(2)]
+        self.send_expect_dropped([self.decapsulated(i) for i in inners], ICMP4_NODE)
+
+    def test_ip4_ttl_expired_rx_address_in_table_preferred(self):
+        """IPv4 time exceeded uses the address of the receiving port in the table"""
+        IcmpErrorSource(self, VRF, SOURCE4).add()
+        inner = self.expiring4(SENDER4)
+        rx = self.send_and_expect(
+            self.sender_side, [self.on_sender_side(inner)], self.sender_side
+        )[0]
+        self.verify_time_exceeded4(rx, inner, self.sender_side.local_ip4)
+
+    def test_ip6_hop_limit_expired_uses_table_source(self):
+        """IPv6 time exceeded after decap uses the source of the table"""
+        IcmpErrorSource(self, VRF, SOURCE6).add()
+        inners = [self.expiring6(s) for s in self.senders6(3)]
+        before = self.err_counter(ICMP6_NODE, TTL_EXPIRE_SENT)
+        rxs = self.send_and_expect(
+            self.underlay, [self.decapsulated(i) for i in inners], self.sender_side
+        )
+        for rx, inner in zip(sorted(rxs, key=lambda p: p[IPv6].dst), inners):
+            self.verify_time_exceeded6(rx, inner, SOURCE6)
+        self.assertEqual(self.err_counter(ICMP6_NODE, TTL_EXPIRE_SENT) - before, 3)
+
+    def test_ip6_hop_limit_expired_dropped_without_source(self):
+        """IPv6 time exceeded after decap with no source is dropped"""
+        inners = [self.expiring6(s) for s in self.senders6(2)]
+        self.send_expect_dropped([self.decapsulated(i) for i in inners], ICMP6_NODE)
+
+    def test_ip6_hop_limit_expired_rx_address_in_table_preferred(self):
+        """IPv6 time exceeded uses the address of the receiving port in the table"""
+        IcmpErrorSource(self, VRF, SOURCE6).add()
+        inner = self.expiring6(SENDER6)
+        rx = self.send_and_expect(
+            self.sender_side, [self.on_sender_side(inner)], self.sender_side
+        )[0]
+        self.verify_time_exceeded6(rx, inner, self.sender_side.local_ip6)
 
     def test_ip4_and_ip6_sources_are_separate(self):
         """An IPv4 source is not used for ICMPv6"""
