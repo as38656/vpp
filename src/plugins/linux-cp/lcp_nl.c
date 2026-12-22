@@ -56,6 +56,7 @@ typedef enum nl_event_type_t_
 {
   NL_EVENT_READ,
   NL_EVENT_ERR,
+  NL_EVENT_SYNC,
 } nl_event_type_t;
 
 typedef struct nl_main
@@ -615,6 +616,7 @@ nl_route_process (vlib_main_t *vm, vlib_node_runtime_t *node,
 	     * reading the notification socket
 	     */
 	    case NL_EVENT_ERR:
+	    case NL_EVENT_SYNC:
 	      nm->nl_status = NL_STATUS_SYNC;
 	      break;
 
@@ -738,10 +740,16 @@ VLIB_REGISTER_NODE (nl_route_process_node, static) = {
   .process_log2_n_stack_bytes = 17,
 };
 
+static void
+lcp_nl_request_sync (void)
+{
+  vlib_process_signal_event (vlib_get_main (), nl_route_process_node.index, NL_EVENT_SYNC, 0);
+}
+
 static clib_error_t *
 lcp_nl_resync_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
-  vlib_process_signal_event (vm, nl_route_process_node.index, NL_EVENT_ERR, 0);
+  lcp_nl_request_sync ();
   return NULL;
 }
 
@@ -803,8 +811,8 @@ lcp_nl_pair_add_cb (lcp_itf_pair_t *pair)
 
   if (!nm->sk_route)
     {
-      NL_INFO ("pair_add_cb: Opening netlink socket, LCP pairs %u", lcp_itf_num_pairs ());
-      lcp_nl_open_socket ();
+      NL_INFO ("pair_add_cb: Requesting netlink sync, LCP pairs %u", lcp_itf_num_pairs ());
+      lcp_nl_request_sync ();
     }
   else if (!lcp_get_netlink_processing_active ())
     lcp_nl_drain_messages ();

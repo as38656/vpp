@@ -1758,20 +1758,35 @@ class TestLinuxCPSRv6Base(TestLinuxCPNetNSBase):
         # The kernel sends a DAD solicitation up to a second after an address
         # is added, and the captures of the tests would count it.
         cls.ns_run("sysctl", "-w", "net.ipv6.conf.default.accept_dad=0")
-        for pg in cls.pg_interfaces:
-            cls.vapi.cli(f"lcp create {pg.name} host-if h{pg.name} netns {cls.ns_name}")
-            pg.admin_up()
-
-        # Joining a VRF cycles the Linux interface, which drops its IPv6
-        # addresses. So it joins before lcp-sync copies the addresses.
-        cls.ns_run("sysctl", "-w", "net.vrf.strict_mode=1")
-        cls.ns_ip("link", "add", "vrf100", "type", "vrf", "table", str(cls.vrf))
-        cls.ns_ip("link", "set", "vrf100", "up")
-        cls.ns_ip("link", "set", "hpg1", "master", "vrf100")
+        cls.set_up_linux()
 
         cls.pg0.config_ip6()
         cls.pg1.config_ip4()
         cls.pg1.config_ip6()
+
+    @classmethod
+    def set_up_linux(cls):
+        cls.create_pairs()
+        # Joining a VRF cycles the Linux interface, which drops its IPv6
+        # addresses. So it joins before lcp-sync copies the addresses.
+        cls.create_vrf_device()
+        cls.join_vrf()
+
+    @classmethod
+    def create_pairs(cls):
+        for pg in cls.pg_interfaces:
+            cls.vapi.cli(f"lcp create {pg.name} host-if h{pg.name} netns {cls.ns_name}")
+            pg.admin_up()
+
+    @classmethod
+    def create_vrf_device(cls):
+        cls.ns_run("sysctl", "-w", "net.vrf.strict_mode=1")
+        cls.ns_ip("link", "add", "vrf100", "type", "vrf", "table", str(cls.vrf))
+        cls.ns_ip("link", "set", "vrf100", "up")
+
+    @classmethod
+    def join_vrf(cls):
+        cls.ns_ip("link", "set", "hpg1", "master", "vrf100")
 
     def setUp(self):
         super().setUp()
@@ -2561,3 +2576,66 @@ class TestLinuxCPSRv6NoConfig(TestLinuxCPSRv6Base):
         self.ns_ip("-4", "route", "del", "10.200.0.0/24", "vrf", "vrf100")
         self.ns_ip("-6", "route", "del", "fc00:0:1:40::")
         self.wait_srv6_counts("local SID removed", 0, 0, 0)
+
+
+@unittest.skipIf(config.skip_netns_tests, "netns not available or disabled from cli")
+class TestLinuxCPKernelStateBeforeFirstPair(TestLinuxCPSRv6Base):
+    """Linux CP reads the kernel state that is there before the first pair"""
+
+    sid = "fc00:0:1:40::"
+    blackhole = "10.201.0.0/24"
+
+    @classmethod
+    def set_up_linux(cls):
+        cls.create_vrf_device()
+        cls.ns_ip(
+            "-6",
+            "route",
+            "add",
+            cls.sid,
+            "encap",
+            "seg6local",
+            "action",
+            "End.DT46",
+            "vrftable",
+            str(cls.vrf),
+            "dev",
+            "vrf100",
+        )
+        cls.ns_ip("-4", "route", "add", "blackhole", cls.blackhole, "vrf", "vrf100")
+        cls.create_pairs()
+        cls.join_vrf()
+
+    def vrf_route_paths(self, prefix):
+        try:
+            route = self.vapi.api(
+                self.vapi.papi.ip_route_lookup,
+                {"table_id": self.vrf, "exact": True, "prefix": prefix},
+            ).route
+        except Exception:
+            return []
+        return [path.type for path in route.paths]
+
+    def test_kernel_state_before_first_pair(self):
+        """Local SID and route added before the first pair reach VPP"""
+        self.wait_srv6_counts("local SID from before the first pair", 0, 0, 1)
+        self.assertEqual(
+            self.localsid_behaviors().get(self.sid),
+            VppEnum.vl_api_sr_behavior_t.SR_BEHAVIOR_API_DT46,
+        )
+        self.poll_for(
+            "blackhole route from before the first pair",
+            lambda: self.vrf_route_paths(self.blackhole),
+            [FibPathType.FIB_PATH_TYPE_DROP],
+            timeout=5,
+        )
+
+        for inner, dst in (
+            (IP(src="192.0.2.1", dst=self.pg1.remote_ip4), self.pg1.remote_ip4),
+            (IPv6(src="2001:db8:9::1", dst=self.pg1.remote_ip6), self.pg1.remote_ip6),
+        ):
+            rx = self.send_and_expect(
+                self.pg0, [self.core_packet(self.sid, inner)] * 3, self.pg1
+            )
+            for p in rx:
+                self.assertEqual(p[1].dst, dst)
