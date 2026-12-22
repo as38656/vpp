@@ -2052,7 +2052,6 @@ ip4_ttl_and_checksum_check (vlib_buffer_t * b, ip4_header_t * ip, u16 * next,
   if (PREDICT_FALSE (ttl <= 0))
     {
       *error = IP4_ERROR_TIME_EXPIRED;
-      vnet_buffer (b)->sw_if_index[VLIB_TX] = (u32) ~ 0;
       icmp4_error_set_vnet_buffer (b, ICMP4_time_exceeded,
 				   ICMP4_time_exceeded_ttl_exceeded_in_transit,
 				   0);

@@ -1830,7 +1830,6 @@ ip6_rewrite_inline_with_gso (vlib_main_t * vm,
 		{
 		  error0 = IP6_ERROR_TIME_EXPIRED;
 		  next0 = IP6_REWRITE_NEXT_ICMP_ERROR;
-		  vnet_buffer (p0)->sw_if_index[VLIB_TX] = (u32) ~ 0;
 		  icmp6_error_set_vnet_buffer (p0, ICMP6_time_exceeded,
 					       ICMP6_time_exceeded_ttl_exceeded_in_transit,
 					       0);
@@ -1858,7 +1857,6 @@ ip6_rewrite_inline_with_gso (vlib_main_t * vm,
 		{
 		  error1 = IP6_ERROR_TIME_EXPIRED;
 		  next1 = IP6_REWRITE_NEXT_ICMP_ERROR;
-		  vnet_buffer (p1)->sw_if_index[VLIB_TX] = (u32) ~ 0;
 		  icmp6_error_set_vnet_buffer (p1, ICMP6_time_exceeded,
 					       ICMP6_time_exceeded_ttl_exceeded_in_transit,
 					       0);
@@ -2021,7 +2019,6 @@ ip6_rewrite_inline_with_gso (vlib_main_t * vm,
 		   */
 		  error0 = IP6_ERROR_TIME_EXPIRED;
 		  next0 = IP6_REWRITE_NEXT_ICMP_ERROR;
-		  vnet_buffer (p0)->sw_if_index[VLIB_TX] = (u32) ~ 0;
 		  icmp6_error_set_vnet_buffer (p0, ICMP6_time_exceeded,
 					       ICMP6_time_exceeded_ttl_exceeded_in_transit,
 					       0);
