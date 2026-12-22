@@ -8,6 +8,7 @@ import unittest
 from scapy.layers.inet import ICMP, IP, UDP, IPerror
 from scapy.layers.inet6 import (
     ICMPv6PacketTooBig,
+    ICMPv6TimeExceeded,
     IPerror6,
     IPv6,
     IPv6ExtHdrSegmentRouting,
@@ -47,6 +48,8 @@ INNER_MTU = EGRESS_MTU - IP6_HDR_LEN
 
 TOO_BIG = "SR: packets too big, ICMP error sent"
 FRAGMENTED = "SR: packets fragmented before encaps"
+TTL_EXPIRED = "SR: TTL expired, ICMP error sent"
+SHORT_LEN = 200
 ENCAPS6_NODE = "sr-pl-rewrite-encaps"
 ENCAPS4_NODE = "sr-pl-rewrite-encaps-v4"
 
@@ -147,20 +150,26 @@ class TestSRv6EncapsMTU(VppTestCase):
             steering.add_vpp_config()
             self.sr_objects.append(steering)
 
-    def ip6_packet(self, intf, length, sport=1234):
+    def ip6_packet(self, intf, length, sport=1234, hlim=64):
         """IPv6/UDP packet to DST6 with the given IPv6 packet length"""
         return (
             Ether(src=intf.remote_mac, dst=intf.local_mac)
-            / IPv6(src=intf.remote_ip6, dst=DST6)
+            / IPv6(src=intf.remote_ip6, dst=DST6, hlim=hlim)
             / UDP(sport=sport, dport=4321)
             / Raw(b"\xa5" * (length - 40 - 8))
         )
 
-    def ip4_packet(self, intf, length, df, ip_id=1):
+    def ip4_packet(self, intf, length, df, ip_id=1, ttl=64):
         """IPv4/UDP packet to DST4 with the given IPv4 packet length"""
         return (
             Ether(src=intf.remote_mac, dst=intf.local_mac)
-            / IP(src=intf.remote_ip4, dst=DST4, flags="DF" if df else 0, id=ip_id)
+            / IP(
+                src=intf.remote_ip4,
+                dst=DST4,
+                flags="DF" if df else 0,
+                id=ip_id,
+                ttl=ttl,
+            )
             / UDP(sport=1234, dport=4321)
             / Raw(b"\x5a" * (length - 20 - 8))
         )
@@ -263,6 +272,66 @@ class TestSRv6EncapsMTU(VppTestCase):
         data = length - 20
         per_fragment = (inner_mtu - 20) & ~7
         return -(-data // per_fragment)
+
+    def verify_time_exceeded6(self, rx, intf, tx):
+        """rx is the ICMPv6 time exceeded for tx, sent back to intf"""
+        self.assertEqual(rx[IPv6].src, intf.local_ip6)
+        self.assertEqual(rx[IPv6].dst, intf.remote_ip6)
+        self.assertEqual(rx[ICMPv6TimeExceeded].code, 0)
+        self.assertEqual(rx[IPerror6].src, tx[IPv6].src)
+        self.assertEqual(rx[IPerror6].dst, tx[IPv6].dst)
+
+    def verify_time_exceeded4(self, rx, intf, tx):
+        """rx is the ICMPv4 time exceeded for tx, sent back to intf"""
+        self.assertEqual(rx[IP].src, intf.local_ip4)
+        self.assertEqual(rx[IP].dst, intf.remote_ip4)
+        self.assertEqual(rx[ICMP].type, 11)
+        self.assertEqual(rx[ICMP].code, 0)
+        self.assertEqual(rx[IPerror].src, tx[IP].src)
+        self.assertEqual(rx[IPerror].dst, tx[IP].dst)
+
+    def send_expect_time_exceeded(self, intf):
+        tx6 = self.ip6_packet(intf, SHORT_LEN, hlim=1)
+        tx4 = self.ip4_packet(intf, SHORT_LEN, df=False, ttl=1)
+        before6 = self.err_counter(ENCAPS6_NODE, TTL_EXPIRED)
+        before4 = self.err_counter(ENCAPS4_NODE, TTL_EXPIRED)
+
+        rx = self.send_and_expect(
+            intf, tx6, intf, assert_nothing_captured=self.pg_interfaces
+        )
+        self.verify_time_exceeded6(rx[0], intf, tx6)
+        rx = self.send_and_expect(
+            intf, tx4, intf, assert_nothing_captured=self.pg_interfaces
+        )
+        self.verify_time_exceeded4(rx[0], intf, tx4)
+
+        self.assertEqual(self.err_counter(ENCAPS6_NODE, TTL_EXPIRED) - before6, 1)
+        self.assertEqual(self.err_counter(ENCAPS4_NODE, TTL_EXPIRED) - before4, 1)
+
+    def test_ttl_expired(self):
+        """Packets whose TTL runs out get time exceeded and are not encapsulated"""
+        self.add_policy([SEGMENT])
+        self.steer()
+        self.send_expect_time_exceeded(self.pg0)
+
+    def test_ttl_expired_to_ingress_vrf(self):
+        """Time exceeded goes back into the VRF of the ingress interface"""
+        self.add_policy([SEGMENT])
+        self.steer(table_id=VRF)
+        self.send_expect_time_exceeded(self.pg3)
+
+    def test_ttl_two_is_encapsulated(self):
+        """Packets with TTL 2 are encapsulated with TTL 1 inside"""
+        self.add_policy([SEGMENT])
+        self.steer()
+        for tx in (
+            self.ip6_packet(self.pg0, SHORT_LEN, hlim=2),
+            self.ip4_packet(self.pg0, SHORT_LEN, df=False, ttl=2),
+        ):
+            rx = self.send_and_expect(
+                self.pg0, tx, self.pg1, assert_nothing_captured=self.pg_interfaces
+            )
+            self.verify_encapsulated(rx[0], tx, [SEGMENT], DEFAULT_MTU)
 
     def test_ipv6_too_big(self):
         """IPv6 packet too big after encaps gets ICMPv6 Packet Too Big"""
