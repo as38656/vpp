@@ -125,16 +125,15 @@ ip4_icmp_error_source_select (u32 rx_sw_if_index, u32 fib_index, const ip4_addre
 {
   const ip46_address_t *configured;
 
-  if (ip4_fib_table_get_index_for_sw_if_index (rx_sw_if_index) == fib_index &&
-      ip4_sas_by_sw_if_index (rx_sw_if_index, dst, src))
-    return true;
-
   configured = ip_icmp_error_source_get (AF_IP4, fib_index);
-  if (configured == NULL)
-    return false;
+  if (configured != NULL)
+    {
+      src->as_u32 = configured->ip4.as_u32;
+      return true;
+    }
 
-  src->as_u32 = configured->ip4.as_u32;
-  return true;
+  return ip4_fib_table_get_index_for_sw_if_index (rx_sw_if_index) == fib_index &&
+	 ip4_sas_by_sw_if_index (rx_sw_if_index, dst, src);
 }
 
 bool
@@ -146,16 +145,15 @@ ip6_icmp_error_source_select (u32 rx_sw_if_index, u32 fib_index, const ip6_addre
   if (ip6_address_is_link_local_unicast (dst))
     return ip6_sas_by_sw_if_index (rx_sw_if_index, dst, src);
 
-  if (ip6_fib_table_get_index_for_sw_if_index (rx_sw_if_index) == fib_index &&
-      ip6_sas_by_sw_if_index (rx_sw_if_index, dst, src))
-    return true;
-
   configured = ip_icmp_error_source_get (AF_IP6, fib_index);
-  if (configured == NULL)
-    return false;
+  if (configured != NULL)
+    {
+      ip6_address_copy (src, &configured->ip6);
+      return true;
+    }
 
-  ip6_address_copy (src, &configured->ip6);
-  return true;
+  return ip6_fib_table_get_index_for_sw_if_index (rx_sw_if_index) == fib_index &&
+	 ip6_sas_by_sw_if_index (rx_sw_if_index, dst, src);
 }
 
 static clib_error_t *

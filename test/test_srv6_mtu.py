@@ -504,6 +504,42 @@ class TestSRv6EncapsMTU(VppTestCase):
         )
         self.verify_fragments(rx, tx, EGRESS_MTU, INNER_MTU)
 
+    def test_icmp_from_table_source(self):
+        """ICMP errors use the source of the ingress table when it has one"""
+        source4, source6 = "192.0.2.99", "2001:db8:ff::99"
+        for address in (source4, source6):
+            self.vapi.ip_icmp_error_source_add_del(
+                is_add=True, table_id=VRF, address=address
+            )
+        try:
+            self.send_expect_errors_from(source4, source6)
+        finally:
+            for address in (source4, source6):
+                self.vapi.ip_icmp_error_source_add_del(
+                    is_add=False, table_id=VRF, address=address
+                )
+
+    def send_expect_errors_from(self, source4, source6):
+        self.pg1.set_ip6_mtu(EGRESS_MTU)
+        self.add_policy([SEGMENT])
+        self.steer(table_id=VRF)
+
+        for tx, src in (
+            (self.ip6_packet(self.pg3, INNER_MTU + 1), source6),
+            (self.ip4_packet(self.pg3, INNER_MTU + 1, df=True), source4),
+            (self.ip6_packet(self.pg3, SHORT_LEN, hlim=1), source6),
+            (self.ip4_packet(self.pg3, SHORT_LEN, df=False, ttl=1), source4),
+        ):
+            rx = self.send_and_expect(
+                self.pg3, tx, self.pg3, assert_nothing_captured=self.pg_interfaces
+            )[0]
+            if IPv6 in tx:
+                self.assertEqual(rx[IPv6].src, src)
+                self.assertEqual(rx[IPerror6].src, tx[IPv6].src)
+            else:
+                self.assertEqual(rx[IP].src, src)
+                self.assertEqual(rx[IPerror].src, tx[IP].src)
+
     def test_multipath_smallest_mtu(self):
         """With several paths to the first segment the smallest MTU is used"""
         self.pg1.set_ip6_mtu(EGRESS_MTU)
