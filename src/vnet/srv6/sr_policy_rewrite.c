@@ -80,6 +80,7 @@ typedef enum
   _ (COUNTER_INSERT, "SR: SRH inserted packets")                                                   \
   _ (COUNTER_BSID, "SR: BindingSID steered packets")                                               \
   _ (PACKET_TOO_BIG, "SR: packets too big, ICMP error sent")                                       \
+  _ (TTL_EXPIRED, "SR: TTL expired, ICMP error sent")                                              \
   _ (FRAGMENTED, "SR: packets fragmented before encaps")
 
 typedef enum
@@ -1393,6 +1394,22 @@ encaps_too_big_v6 (vlib_node_runtime_t *node, vlib_buffer_t *b0, const ip6_sr_sl
   return SR_POLICY_REWRITE_NEXT_IP6_ICMP_ERROR;
 }
 
+static_always_inline bool
+encaps_hop_limit_expired_v6 (vlib_buffer_t *b0, ip6_header_t *ip0_encap)
+{
+  return !(b0->flags & VNET_BUFFER_F_LOCALLY_ORIGINATED) && ip0_encap->hop_limit <= 1;
+}
+
+static_always_inline u32
+encaps_time_exceeded_v6 (vlib_node_runtime_t *node, vlib_buffer_t *b0)
+{
+  icmp6_error_set_vnet_buffer (b0, ICMP6_time_exceeded, ICMP6_time_exceeded_ttl_exceeded_in_transit,
+			       0);
+  b0->error = node->errors[SR_POLICY_REWRITE_ERROR_TTL_EXPIRED];
+
+  return SR_POLICY_REWRITE_NEXT_IP6_ICMP_ERROR;
+}
+
 /**
  * @brief Encapsulate one IPv6 packet, or send it to ICMP when it is too big
  *
@@ -1407,6 +1424,9 @@ encaps_one_v6 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b0,
   ASSERT (b0->current_data + VLIB_BUFFER_PRE_DATA_SIZE >= vec_len (sl0->rewrite));
 
   ip0_encap = vlib_buffer_get_current (b0);
+
+  if (PREDICT_FALSE (encaps_hop_limit_expired_v6 (b0, ip0_encap)))
+    return encaps_time_exceeded_v6 (node, b0);
 
   if (PREDICT_FALSE (encaps_inner_length_v6 (b0, ip0_encap) > sl0->inner_mtu))
     return encaps_too_big_v6 (node, b0, sl0);
@@ -1765,6 +1785,22 @@ encaps_too_big_v4 (vlib_node_runtime_t *node, vlib_buffer_t *b0, ip4_header_t *i
   return SR_POLICY_REWRITE_NEXT_IP4_FRAG;
 }
 
+static_always_inline bool
+encaps_ttl_expired_v4 (vlib_buffer_t *b0, ip4_header_t *ip0_encap)
+{
+  return !(b0->flags & VNET_BUFFER_F_LOCALLY_ORIGINATED) && ip0_encap->ttl <= 1;
+}
+
+static_always_inline u32
+encaps_time_exceeded_v4 (vlib_node_runtime_t *node, vlib_buffer_t *b0)
+{
+  icmp4_error_set_vnet_buffer (b0, ICMP4_time_exceeded, ICMP4_time_exceeded_ttl_exceeded_in_transit,
+			       0);
+  b0->error = node->errors[SR_POLICY_REWRITE_ERROR_TTL_EXPIRED];
+
+  return SR_POLICY_REWRITE_NEXT_IP4_ICMP_ERROR;
+}
+
 /**
  * @brief Encapsulate one IPv4 packet, or fragment it or send it to ICMP when
  * it is too big
@@ -1781,6 +1817,9 @@ encaps_one_v4 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_buffer_t *b0,
   ASSERT (b0->current_data + VLIB_BUFFER_PRE_DATA_SIZE >= vec_len (sl0->rewrite));
 
   ip0_encap = vlib_buffer_get_current (b0);
+
+  if (PREDICT_FALSE (encaps_ttl_expired_v4 (b0, ip0_encap)))
+    return encaps_time_exceeded_v4 (node, b0);
 
   if (PREDICT_FALSE (encaps_inner_length_v4 (b0, ip0_encap) > sl0->inner_mtu))
     return encaps_too_big_v4 (node, b0, ip0_encap, sl0);
