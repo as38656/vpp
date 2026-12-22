@@ -1380,8 +1380,7 @@ encaps_inner_length_v6 (vlib_buffer_t *b0, ip6_header_t *ip0_encap)
  * @brief Send an IPv6 packet that does not fit the path MTU to ICMP
  *
  * This node has not changed sw_if_index[VLIB_TX] yet, so ip6-icmp-error
- * looks up the source in the table that steered the packet. It sends the
- * error from an address of the receive interface.
+ * looks up the source in the table that steered the packet.
  *
  * @return next node index
  */
@@ -1757,8 +1756,7 @@ encaps_inner_length_v4 (vlib_buffer_t *b0, ip4_header_t *ip0_encap)
  *
  * With DF the packet goes to ICMP. This node has not changed
  * sw_if_index[VLIB_TX] yet, so ip4-icmp-error looks up the source in the
- * table that steered the packet. It sends the error from an address of the
- * receive interface.
+ * table that steered the packet.
  *
  * Without DF ip4-frag fragments the packet. It keeps adj_index[VLIB_TX] in
  * the fragments and sends them back to this node, so they use the same

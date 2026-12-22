@@ -301,9 +301,17 @@ class TestIpIcmpErrorSource(VppTestCase):
             self.verify_frag_needed(rx, inner, SOURCE4)
         self.assertEqual(self.err_counter(ICMP4_NODE, UNREACH_SENT4) - before, 3)
 
-    def test_ip4_rx_address_in_table_preferred(self):
-        """IPv4 address of the receiving port in the table comes first"""
+    def test_ip4_table_source_over_rx_address(self):
+        """IPv4 frag needed uses the source of the table, not the receiving port"""
         IcmpErrorSource(self, VRF, SOURCE4).add()
+        inner = self.inner4(SENDER4)
+        rx = self.send_and_expect(
+            self.sender_side, [self.on_sender_side(inner)], self.sender_side
+        )[0]
+        self.verify_frag_needed(rx, inner, SOURCE4)
+
+    def test_ip4_rx_address_without_source(self):
+        """IPv4 frag needed uses the receiving port when the table has no source"""
         inner = self.inner4(SENDER4)
         rx = self.send_and_expect(
             self.sender_side, [self.on_sender_side(inner)], self.sender_side
@@ -334,9 +342,17 @@ class TestIpIcmpErrorSource(VppTestCase):
             self.verify_packet_too_big(rx, inner, SOURCE6)
         self.assertEqual(self.err_counter(ICMP6_NODE, TOO_BIG_SENT6) - before, 3)
 
-    def test_ip6_rx_address_in_table_preferred(self):
-        """IPv6 address of the receiving port in the table comes first"""
+    def test_ip6_table_source_over_rx_address(self):
+        """IPv6 packet too big uses the source of the table, not the receiving port"""
         IcmpErrorSource(self, VRF, SOURCE6).add()
+        inner = self.inner6(SENDER6)
+        rx = self.send_and_expect(
+            self.sender_side, [self.on_sender_side(inner)], self.sender_side
+        )[0]
+        self.verify_packet_too_big(rx, inner, SOURCE6)
+
+    def test_ip6_rx_address_without_source(self):
+        """IPv6 packet too big uses the receiving port when the table has no source"""
         inner = self.inner6(SENDER6)
         rx = self.send_and_expect(
             self.sender_side, [self.on_sender_side(inner)], self.sender_side
@@ -360,9 +376,17 @@ class TestIpIcmpErrorSource(VppTestCase):
         inners = [self.expiring4(s) for s in self.senders4(2)]
         self.send_expect_dropped([self.decapsulated(i) for i in inners], ICMP4_NODE)
 
-    def test_ip4_ttl_expired_rx_address_in_table_preferred(self):
-        """IPv4 time exceeded uses the address of the receiving port in the table"""
+    def test_ip4_ttl_expired_table_source_over_rx_address(self):
+        """IPv4 time exceeded uses the source of the table, not the receiving port"""
         IcmpErrorSource(self, VRF, SOURCE4).add()
+        inner = self.expiring4(SENDER4)
+        rx = self.send_and_expect(
+            self.sender_side, [self.on_sender_side(inner)], self.sender_side
+        )[0]
+        self.verify_time_exceeded4(rx, inner, SOURCE4)
+
+    def test_ip4_ttl_expired_rx_address_without_source(self):
+        """IPv4 time exceeded uses the receiving port when the table has no source"""
         inner = self.expiring4(SENDER4)
         rx = self.send_and_expect(
             self.sender_side, [self.on_sender_side(inner)], self.sender_side
@@ -386,9 +410,17 @@ class TestIpIcmpErrorSource(VppTestCase):
         inners = [self.expiring6(s) for s in self.senders6(2)]
         self.send_expect_dropped([self.decapsulated(i) for i in inners], ICMP6_NODE)
 
-    def test_ip6_hop_limit_expired_rx_address_in_table_preferred(self):
-        """IPv6 time exceeded uses the address of the receiving port in the table"""
+    def test_ip6_hop_limit_expired_table_source_over_rx_address(self):
+        """IPv6 time exceeded uses the source of the table, not the receiving port"""
         IcmpErrorSource(self, VRF, SOURCE6).add()
+        inner = self.expiring6(SENDER6)
+        rx = self.send_and_expect(
+            self.sender_side, [self.on_sender_side(inner)], self.sender_side
+        )[0]
+        self.verify_time_exceeded6(rx, inner, SOURCE6)
+
+    def test_ip6_hop_limit_expired_rx_address_without_source(self):
+        """IPv6 time exceeded uses the receiving port when the table has no source"""
         inner = self.expiring6(SENDER6)
         rx = self.send_and_expect(
             self.sender_side, [self.on_sender_side(inner)], self.sender_side
