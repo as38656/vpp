@@ -193,7 +193,12 @@ class TestAfPacketChecksum(TestVPPInterfacesQemu, VppTestCase):
         # Zero makes the topology helper disable Linux checksum offloads.
         topology["client_if_gso"] = topology["server_if_gso"] = 1
         self.setUpTestToplogy(topology, ip_version)
-        self.set_interfaces_mtu(1500)
+        self.set_interfaces_mtu(
+            mtu=1500,
+            ip_version=ip_version,
+            vpp_interfaces=self.vpp_interfaces,
+            linux_interfaces=self.linux_interfaces,
+        )
         self.vapi.cli("clear trace")
         self.vapi.cli("trace add af-packet-input 128")
         helpers = self.helper_affinity()
