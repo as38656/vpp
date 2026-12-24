@@ -81,6 +81,7 @@ sflow_node_ingress_egress (vlib_main_t *vm, vlib_node_runtime_t *node,
      so we never see sfwk->skip==0. */
 
   u32 pkts = n_left_from;
+  u32 *next_sample = from;
   if (PREDICT_TRUE (sfwk->skip > pkts))
     {
       /* skip the whole frame-vector */
@@ -92,7 +93,7 @@ sflow_node_ingress_egress (vlib_main_t *vm, vlib_node_runtime_t *node,
       while (pkts >= sfwk->skip)
 	{
 	  /* reach in to get the one we want. */
-	  vlib_buffer_t *bN = vlib_get_buffer (vm, from[sfwk->skip - 1]);
+	  vlib_buffer_t *bN = vlib_get_buffer (vm, next_sample[sfwk->skip - 1]);
 
 	  /* Sample this packet header. */
 	  u32 hdr = bN->current_length;
@@ -151,6 +152,7 @@ sflow_node_ingress_egress (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  if (PREDICT_FALSE (!sflow_fifo_enqueue (&sfwk->fifo, &sample)))
 	    sfwk->drop++;
 
+	  next_sample += sfwk->skip;
 	  pkts -= sfwk->skip;
 	  sfwk->pool += sfwk->skip;
 	  sfwk->skip = sflow_next_random_skip (sfwk);
