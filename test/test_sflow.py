@@ -8,6 +8,74 @@ from scapy.packet import Raw
 from scapy.layers.inet import IP, UDP
 from random import randint
 import re  # for finding counters in "sh errors" output
+import socket
+import struct
+
+NETLINK_GENERIC = 16
+SOL_NETLINK = 270
+NETLINK_ADD_MEMBERSHIP = 1
+GENL_ID_CTRL = 16
+CTRL_CMD_GETFAMILY = 3
+CTRL_ATTR_FAMILY_NAME = 2
+CTRL_ATTR_MCAST_GROUPS = 7
+CTRL_ATTR_MCAST_GRP_NAME = 1
+CTRL_ATTR_MCAST_GRP_ID = 2
+PSAMPLE_ATTR_DATA = 6
+NLMSG_ERROR = 2
+
+
+def netlink_attrs(data):
+    attrs = {}
+    offset = 0
+    while offset + 4 <= len(data):
+        length, kind = struct.unpack_from("HH", data, offset)
+        if length < 4:
+            break
+        attrs[kind & 0x3FFF] = data[offset + 4 : offset + length]
+        offset += (length + 3) & ~3
+    return attrs
+
+
+class PsampleListener:
+    """Reads the packet headers that VPP sends to the kernel psample module"""
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_GENERIC)
+        self.sock.bind((0, 0))
+        self.sock.settimeout(1)
+        group = self.packets_group()
+        self.sock.setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, group)
+        self.sock.setblocking(False)
+
+    def packets_group(self):
+        name = b"psample\0"
+        attr = struct.pack("HH", 4 + len(name), CTRL_ATTR_FAMILY_NAME) + name
+        attr += b"\0" * (-len(attr) % 4)
+        header = struct.pack("IHHII", 20 + len(attr), GENL_ID_CTRL, 1, 1, 0)
+        self.sock.send(header + struct.pack("BBH", CTRL_CMD_GETFAMILY, 1, 0) + attr)
+        reply = self.sock.recv(65536)
+        if struct.unpack_from("H", reply, 4)[0] == NLMSG_ERROR:
+            raise OSError("the psample module is not loaded")
+        groups = netlink_attrs(netlink_attrs(reply[20:])[CTRL_ATTR_MCAST_GROUPS])
+        for group in groups.values():
+            fields = netlink_attrs(group)
+            if fields[CTRL_ATTR_MCAST_GRP_NAME].rstrip(b"\0") == b"packets":
+                return struct.unpack("I", fields[CTRL_ATTR_MCAST_GRP_ID])[0]
+        raise OSError("psample has no packets group")
+
+    def headers(self):
+        found = []
+        while True:
+            try:
+                message = self.sock.recv(65536)
+            except BlockingIOError:
+                return found
+            attrs = netlink_attrs(message[20:])
+            if PSAMPLE_ATTR_DATA in attrs:
+                found.append(attrs[PSAMPLE_ATTR_DATA])
+
+    def close(self):
+        self.sock.close()
 
 
 class SFlowTestCase(VppTestCase):
@@ -218,3 +286,41 @@ class SFlowTestCase(VppTestCase):
 
         # verify sflow counters
         self.verify_sflow(count)
+
+    def test_samples_follow_packets_in_one_frame(self):
+        """With 1-in-1 sampling, each packet of a frame gives its own sample"""
+        try:
+            listener = PsampleListener()
+        except OSError as e:
+            self.skipTest(str(e))
+        self.addCleanup(listener.close)
+        self.vapi.sflow_sampling_rate_set(sampling_N=1)
+        if not self.is_hw_interface_in_dump(self.vapi.sflow_interface_dump(), 1):
+            self.vapi.sflow_enable_disable(hw_if_index=1, enable_disable=True)
+            self.addCleanup(
+                self.vapi.sflow_enable_disable, hw_if_index=1, enable_disable=False
+            )
+
+        dports = list(range(5000, 5008))
+        packets = [
+            Ether(dst=self.pg0.local_mac, src=self.pg0.remote_mac)
+            / IP(src=self.pg0.remote_ip4, dst=self.pg1.remote_ip4)
+            / UDP(sport=1234, dport=dport)
+            / Raw(b"\xa5" * 64)
+            for dport in dports
+        ]
+        self.pg0.add_stream(packets)
+        self.pg1.enable_capture()
+        self.pg_start()
+        self.pg1.get_capture(len(packets))
+
+        sampled = []
+        for _ in range(10):
+            self.virtual_sleep(0.5, remark="let the sflow process send samples")
+            for header in listener.headers():
+                p = Ether(header)
+                if UDP in p and p[IP].src == self.pg0.remote_ip4:
+                    sampled.append(p[UDP].dport)
+            if len(sampled) >= len(dports):
+                break
+        self.assertEqual(sorted(sampled), dports)
