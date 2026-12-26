@@ -4,6 +4,7 @@
 import unittest
 from re import search
 
+from scapy.contrib.wireguard import Wireguard, WireguardTransport
 from scapy.layers.inet import IP, UDP
 from scapy.layers.inet6 import IPv6, IPv6ExtHdrSegmentRouting
 from scapy.layers.l2 import GRE, Ether
@@ -310,6 +311,56 @@ class SRv6WireguardBase(SRv6UnderlayBase):
         rx = self.send_and_expect(self.pg0, [resp], self.pg0)[0]
         keepalive = peer.decrypt_transport(Ether() / self.srv6_decap(rx), outer6)
         self.assertEqual(0, len(keepalive))
+
+
+@unittest.skipIf(
+    "wireguard" in config.excluded_plugins, "Exclude Wireguard plugin tests"
+)
+@tag_run_solo
+class TestSRv6Wireguard(SRv6TunnelTests, SRv6WireguardBase):
+    """Wireguard over SRv6 Test Case"""
+
+    def setup_tunnel(self, outer6, overlay_table):
+        peer = self.add_peer(outer6, overlay_table)
+        self.handshake(peer, outer6)
+        self.counter = 0
+
+        def mk_outer(p):
+            data = Wireguard(message_type=4, reserved_zero=0) / WireguardTransport(
+                receiver_index=peer.sender,
+                counter=self.counter,
+                encrypted_encapsulated_packet=peer.encrypt_transport(p),
+            )
+            self.counter += 1
+            return (
+                self.outer_header(outer6)
+                / UDP(sport=peer.port, dport=peer.itf.port)
+                / data
+            )
+
+        def parse_outer(p):
+            inner = peer.decrypt_transport(Ether() / p, outer6)
+            return (IPv6 if inner[0] >> 4 == 6 else IP)(inner)
+
+        return mk_outer, parse_outer
+
+
+class TestSRv6WireguardAsync(TestSRv6Wireguard):
+    """Wireguard over SRv6 in async mode Test Case"""
+
+    def setUp(self):
+        super().setUp()
+        self.vapi.wg_set_async_mode(async_enable=True)
+
+    def tearDown(self):
+        self.vapi.wg_set_async_mode(async_enable=False)
+        super().tearDown()
+
+
+class TestSRv6WireguardWorkers(TestSRv6Wireguard):
+    """Wireguard over SRv6 in multi worker setup Test Case"""
+
+    vpp_worker_count = 2
 
 
 @unittest.skipIf(
