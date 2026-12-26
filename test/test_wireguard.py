@@ -37,14 +37,14 @@ from Crypto.Random import get_random_bytes
 
 from vpp_interface import VppInterface
 from vpp_pg_interface import is_ipv6_misc
-from vpp_ip_route import VppIpRoute, VppRoutePath
+from vpp_ip_route import VppIpRoute, VppIpTable, VppRoutePath
 from vpp_l2 import VppBridgeDomain, VppBridgeDomainPort
 from vpp_vxlan_tunnel import VppVxlanTunnel
 from vpp_object import VppObject
 from vpp_papi import VppEnum
 from asfframework import tag_run_solo, tag_fixme_vpp_debug
 from framework import VppTestCase
-from re import compile
+from re import compile, search
 import unittest
 
 """ TestWg is a subclass of  VPPTestCase classes.
@@ -151,13 +151,23 @@ HANDSHAKE_JITTER = 0.5
 
 
 class VppWgPeer(VppObject):
-    def __init__(self, test, itf, endpoint, port, allowed_ips, persistent_keepalive=15):
+    def __init__(
+        self,
+        test,
+        itf,
+        endpoint,
+        port,
+        allowed_ips,
+        persistent_keepalive=15,
+        table_id=0,
+    ):
         self._test = test
         self.itf = itf
         self.endpoint = endpoint
         self.port = port
         self.allowed_ips = allowed_ips
         self.persistent_keepalive = persistent_keepalive
+        self.table_id = table_id
 
         # remote peer's public
         self.private_key = X25519PrivateKey.generate()
@@ -180,6 +190,7 @@ class VppWgPeer(VppObject):
             peer={
                 "public_key": self.public_key_bytes(),
                 "port": self.port,
+                "table_id": self.table_id,
                 "endpoint": self.endpoint,
                 "n_allowed_ips": len(self.allowed_ips),
                 "allowed_ips": self.allowed_ips,
@@ -214,8 +225,8 @@ class VppWgPeer(VppObject):
                 and p.peer.sw_if_index == self.itf.sw_if_index
                 and len(self.allowed_ips) == p.peer.n_allowed_ips
             ):
-                self.allowed_ips.sort()
-                p.peer.allowed_ips.sort()
+                self.allowed_ips.sort(key=str)
+                p.peer.allowed_ips.sort(key=str)
 
                 for a1, a2 in zip(self.allowed_ips, p.peer.allowed_ips):
                     if str(a1) != str(a2):
@@ -2160,6 +2171,110 @@ class TestWg(VppTestCase):
         wg0.remove_vpp_config()
         wg1.remove_vpp_config()
 
+    def _test_wg_peer_without_session_tmpl(self, is_async, is_ip6):
+        self.vapi.wg_set_async_mode(is_async)
+        port = 12323
+        NUM_PKTS = 32
+
+        if is_ip6:
+            wg0 = VppWgInterface(self, self.pg1.local_ip6, port).add_vpp_config()
+            wg0.admin_up()
+            wg0.config_ip6()
+        else:
+            wg0 = VppWgInterface(self, self.pg1.local_ip4, port).add_vpp_config()
+            wg0.admin_up()
+            wg0.config_ip4()
+
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        self.pg1.generate_remote_hosts(2)
+        if is_ip6:
+            self.pg1.configure_ipv6_neighbors()
+            ip, plen, src = IPv6, 112, self.pg0.remote_ip6
+            endpoints = [h.ip6 for h in self.pg1.remote_hosts]
+            networks, hosts = ["1::3:0", "1::4:0"], ["1::3:1", "1::4:1"]
+            kp_error, base_kp_err = self.kp6_error, self.base_kp6_err
+        else:
+            self.pg1.configure_ipv4_neighbors()
+            ip, plen, src = IP, 24, self.pg0.remote_ip4
+            endpoints = [h.ip4 for h in self.pg1.remote_hosts]
+            networks, hosts = ["10.11.3.0", "10.11.4.0"], ["10.11.3.1", "10.11.4.1"]
+            kp_error, base_kp_err = self.kp4_error, self.base_kp4_err
+
+        peers = []
+        routes = []
+        for i in range(2):
+            peers.append(
+                VppWgPeer(
+                    self,
+                    wg0,
+                    endpoints[i],
+                    port + 1 + i,
+                    ["%s/%d" % (networks[i], plen)],
+                ).add_vpp_config()
+            )
+            routes.append(
+                VppIpRoute(
+                    self, networks[i], plen, [VppRoutePath(hosts[i], wg0.sw_if_index)]
+                ).add_vpp_config()
+            )
+
+        rxs = self.pg1.get_capture(2, timeout=2)
+        init = [rx for rx in rxs if rx[ip].dst == endpoints[0]]
+        self.assertEqual(1, len(init))
+        resp = peers[0].consume_init(init[0], self.pg1, is_ip6=is_ip6)
+        rxs = self.send_and_expect(
+            self.pg1,
+            [resp],
+            self.pg1,
+            filter_out_fn=filter_out_misc_and_handshake_init,
+        )
+        self.assertEqual(0, len(peers[0].decrypt_transport(rxs[0], is_ip6=is_ip6)))
+
+        pkts = [
+            Ether(dst=self.pg0.local_mac, src=self.pg0.remote_mac)
+            / ip(src=src, dst=host)
+            / UDP(sport=555, dport=556)
+            / Raw(b"\x00" * 80)
+            for host in hosts
+        ]
+        rxs = self.send_and_expect(
+            self.pg0,
+            pkts * NUM_PKTS,
+            self.pg1,
+            n_rx=NUM_PKTS,
+            filter_out_fn=filter_out_misc_and_handshake_init,
+        )
+        peers[0].validate_encapped(
+            rxs, pkts[0], is_tunnel_ip6=is_ip6, is_transport_ip6=is_ip6
+        )
+        self.assertEqual(
+            base_kp_err + NUM_PKTS, self.statistics.get_err_counter(kp_error)
+        )
+
+        for r in routes:
+            r.remove_vpp_config()
+        for p in peers:
+            p.remove_vpp_config()
+        wg0.remove_vpp_config()
+
+    def test_wg_peer_without_session_v4_sync(self):
+        """Peer without a session next to a peer with one (v4, sync)"""
+        self._test_wg_peer_without_session_tmpl(is_async=False, is_ip6=False)
+
+    def test_wg_peer_without_session_v4_async(self):
+        """Peer without a session next to a peer with one (v4, async)"""
+        self._test_wg_peer_without_session_tmpl(is_async=True, is_ip6=False)
+
+    def test_wg_peer_without_session_v6_sync(self):
+        """Peer without a session next to a peer with one (v6, sync)"""
+        self._test_wg_peer_without_session_tmpl(is_async=False, is_ip6=True)
+
+    def test_wg_peer_without_session_v6_async(self):
+        """Peer without a session next to a peer with one (v6, async)"""
+        self._test_wg_peer_without_session_tmpl(is_async=True, is_ip6=True)
+
     def test_wg_multi_interface(self):
         """Multi-tunnel on the same port"""
         port = 12500
@@ -3096,3 +3211,327 @@ class TestWgFIB(VppTestCase):
         r1.remove_vpp_config()
         new_peer.remove_vpp_config()
         wg0.remove_vpp_config()
+
+
+@unittest.skipIf(
+    "wireguard" in config.excluded_plugins, "Exclude Wireguard plugin tests"
+)
+@tag_run_solo
+class TestWgPeerTable(VppTestCase):
+    """Wireguard peer table Test Case"""
+
+    table_id = 10
+    port = 12323
+    hs_send4_err = "/err/wg4-input/Failed while sending Handshake"
+    hs_send6_err = "/err/wg6-input/Failed while sending Handshake"
+
+    def setUp(self):
+        super(TestWgPeerTable, self).setUp()
+
+        self.create_pg_interfaces(range(2))
+
+        # pg0 is the inner side and stays in the default table,
+        # pg1 is the tunnel side and lives in the peer table.
+        # One more IPv6 table first, for the peer table to have a
+        # different FIB index in each address family.
+        VppIpTable(self, self.table_id + 10, is_ip6=1).add_vpp_config()
+        self.tables = [
+            VppIpTable(self, self.table_id).add_vpp_config(),
+            VppIpTable(self, self.table_id, is_ip6=1).add_vpp_config(),
+        ]
+        self.assertNotEqual(self.fib_index(False), self.fib_index(True))
+        self.pg1.set_table_ip4(self.table_id)
+        self.pg1.set_table_ip6(self.table_id)
+
+        for i in self.pg_interfaces:
+            i.admin_up()
+            i.config_ip4()
+            i.config_ip6()
+            i.resolve_arp()
+            i.resolve_ndp()
+
+        # decoys: the default table reaches the endpoint via the wrong
+        # interface, so whatever is looked up there shows up on pg0
+        VppIpRoute(
+            self,
+            self.pg1.remote_ip4,
+            32,
+            [VppRoutePath(self.pg0.remote_ip4, self.pg0.sw_if_index)],
+        ).add_vpp_config()
+        VppIpRoute(
+            self,
+            self.pg1.remote_ip6,
+            128,
+            [VppRoutePath(self.pg0.remote_ip6, self.pg0.sw_if_index)],
+        ).add_vpp_config()
+
+    def tearDown(self):
+        for i in self.pg_interfaces:
+            i.unconfig_ip4()
+            i.unconfig_ip6()
+            i.set_table_ip4(0)
+            i.set_table_ip6(0)
+            i.admin_down()
+        super(TestWgPeerTable, self).tearDown()
+
+    def fib_index(self, is_ip6):
+        out = self.vapi.cli(
+            "show %s fib table %d summary" % ("ip6" if is_ip6 else "ip", self.table_id)
+        )
+        return int(search(r"fib_index:(\d+)", out).group(1))
+
+    def mk_wg(self, is_ip6, table_id, endpoint=None, port=None, keepalive=15):
+        src = self.pg1.local_ip6 if is_ip6 else self.pg1.local_ip4
+        if endpoint is None:
+            endpoint = self.pg1.remote_ip6 if is_ip6 else self.pg1.remote_ip4
+            port = self.port + 1
+
+        wg0 = VppWgInterface(self, src, self.port).add_vpp_config()
+        wg0.admin_up()
+        wg0.config_ip4()
+
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        peer = VppWgPeer(
+            self,
+            wg0,
+            endpoint,
+            port,
+            ["10.11.3.0/24"],
+            persistent_keepalive=keepalive,
+            table_id=table_id,
+        ).add_vpp_config()
+        return wg0, peer
+
+    def mk_data(self, peer, is_ip6, counter):
+        return (
+            peer.mk_tunnel_header(self.pg1, is_ip6)
+            / Wireguard(message_type=4, reserved_zero=0)
+            / WireguardTransport(
+                receiver_index=peer.sender,
+                counter=counter,
+                encrypted_encapsulated_packet=peer.encrypt_transport(
+                    IP(src="10.11.3.1", dst=self.pg0.remote_ip4, ttl=20)
+                    / UDP(sport=222, dport=223)
+                    / Raw()
+                ),
+            )
+        )
+
+    def verify_data(self, peer, is_ip6, counter=0):
+        # tunnel -> inner side
+        rxs = self.send_and_expect(
+            self.pg1, [self.mk_data(peer, is_ip6, counter)], self.pg0
+        )
+        self.assertEqual(rxs[0][IP].dst, self.pg0.remote_ip4)
+
+        # inner side -> tunnel
+        p = (
+            Ether(dst=self.pg0.local_mac, src=self.pg0.remote_mac)
+            / IP(src=self.pg0.remote_ip4, dst="10.11.3.2")
+            / UDP(sport=555, dport=556)
+            / Raw()
+        )
+        rxs = self.send_and_expect(
+            self.pg0, [p], self.pg1, filter_out_fn=filter_out_misc_and_handshake_init
+        )
+        peer.validate_encapped(rxs, p, is_tunnel_ip6=is_ip6)
+
+    def _test_initiator_tmpl(self, is_ip6):
+        wg0, peer = self.mk_wg(is_ip6, self.table_id)
+        VppIpRoute(
+            self, "10.11.3.0", 24, [VppRoutePath("10.11.3.1", wg0.sw_if_index)]
+        ).add_vpp_config()
+
+        # the initiation is routed in the peer table, not in the default one
+        rxs = self.pg1.get_capture(1, timeout=2)
+        self.pg0.assert_nothing_captured(timeout=0.1)
+        resp = peer.consume_init(rxs[0], self.pg1, is_ip6=is_ip6)
+
+        # and so is the keepalive that completes the handshake
+        rxs = self.send_and_expect_only(self.pg1, [resp], self.pg1, timeout=0.1)
+        self.assertEqual(0, len(peer.decrypt_transport(rxs[0], is_ip6=is_ip6)))
+
+        self.verify_data(peer, is_ip6)
+
+    def test_initiator_v4(self):
+        """Initiation and keepalive in the peer table (v4)"""
+        self._test_initiator_tmpl(is_ip6=False)
+
+    def test_initiator_v6(self):
+        """Initiation and keepalive in the peer table (v6)"""
+        self._test_initiator_tmpl(is_ip6=True)
+
+    def _test_responder_tmpl(self, is_ip6):
+        # the endpoint is not known in advance, it is learnt from the handshake
+        wg0, peer = self.mk_wg(is_ip6, self.table_id, "::" if is_ip6 else "0.0.0.0", 0)
+        peer.change_endpoint(
+            self.pg1.remote_ip6 if is_ip6 else self.pg1.remote_ip4, self.port + 1
+        )
+        VppIpRoute(
+            self, "10.11.3.0", 24, [VppRoutePath("10.11.3.1", wg0.sw_if_index)]
+        ).add_vpp_config()
+
+        # the response is routed in the peer table, not in the default one
+        init = peer.mk_handshake(self.pg1, is_ip6=is_ip6)
+        rxs = self.send_and_expect_only(self.pg1, [init], self.pg1, timeout=0.1)
+        peer.consume_response(rxs[0], is_ip6=is_ip6)
+
+        self.verify_data(peer, is_ip6)
+
+    def test_responder_v4(self):
+        """Response to a roaming peer in the peer table (v4)"""
+        self._test_responder_tmpl(is_ip6=False)
+
+    def test_responder_v6(self):
+        """Response to a roaming peer in the peer table (v6)"""
+        self._test_responder_tmpl(is_ip6=True)
+
+    def _test_cookie_tmpl(self, is_ip6):
+        # the peer is reachable in the default table (the decoy), while its
+        # handshakes arrive in another one: before the sender is authenticated
+        # only the receive table can be used for the cookie reply
+        wg0, peer = self.mk_wg(is_ip6, 0)
+
+        # skip the first automatic handshake
+        self.pg0.get_capture(1, timeout=2)
+
+        # go under load; the responses follow the peer table, so everything
+        # captured on pg1 is a cookie reply
+        init = peer.mk_handshake(self.pg1, is_ip6=is_ip6)
+        txs = [init] * HANDSHAKE_NUM_PER_PEER_UNTIL_UNDER_LOAD
+        rxs = self.send_and_expect_some(self.pg1, txs, self.pg1)
+        for rx in rxs:
+            peer.consume_cookie(rx, is_ip6=is_ip6)
+
+        # clear up under load state
+        self.sleep(UNDER_LOAD_INTERVAL)
+
+    def test_cookie_v4(self):
+        """Cookie reply in the receive table (v4)"""
+        self._test_cookie_tmpl(is_ip6=False)
+
+    def test_cookie_v6(self):
+        """Cookie reply in the receive table (v6)"""
+        self._test_cookie_tmpl(is_ip6=True)
+
+    def verify_no_response(self, peer, is_ip6):
+        err = self.hs_send6_err if is_ip6 else self.hs_send4_err
+        base = self.statistics.get_err_counter(err)
+        init = peer.mk_handshake(self.pg1, is_ip6=is_ip6)
+        self.send_and_assert_no_replies(self.pg1, [init], timeout=0.5)
+        self.assertEqual(base + 1, self.statistics.get_err_counter(err))
+
+    def _test_missing_table_tmpl(self, is_ip6):
+        wg0, peer = self.mk_wg(is_ip6, self.table_id + 1)
+        # no table: nothing is sent, in particular not via the default table
+        self.sleep(2 * HANDSHAKE_JITTER)
+        for i in self.pg_interfaces:
+            i.assert_nothing_captured(timeout=0.1)
+        self.verify_no_response(peer, is_ip6)
+
+    def test_missing_table_v4(self):
+        """No handshake without the peer table (v4)"""
+        self._test_missing_table_tmpl(is_ip6=False)
+
+    def test_missing_table_v6(self):
+        """No handshake without the peer table (v6)"""
+        self._test_missing_table_tmpl(is_ip6=True)
+
+    def test_deleted_table(self):
+        """No handshake after the peer table is deleted"""
+        wg0, peer = self.mk_wg(False, self.table_id)
+        self.pg1.get_capture(1, timeout=2)
+
+        # move the tunnel side to the default table and delete the peer one
+        self.pg1.unconfig_ip4()
+        self.pg1.set_table_ip4(0)
+        self.pg1.config_ip4()
+        self.pg1.resolve_arp()
+        self.tables[0].remove_vpp_config()
+
+        self.verify_no_response(peer, False)
+
+    def _test_deleted_table_with_route_tmpl(self, is_ip6):
+        wg0, peer = self.mk_wg(is_ip6, self.table_id)
+        r1 = VppIpRoute(
+            self, "10.11.3.0", 24, [VppRoutePath("10.11.3.1", wg0.sw_if_index)]
+        ).add_vpp_config()
+        self.pg1.get_capture(1, timeout=2)
+
+        # move the tunnel side to the default table and delete the peer one
+        self.pg1.unconfig_ip4()
+        self.pg1.unconfig_ip6()
+        self.pg1.set_table_ip4(0)
+        self.pg1.set_table_ip6(0)
+        self.pg1.config_ip4()
+        self.pg1.config_ip6()
+        for t in self.tables:
+            t.remove_vpp_config()
+
+        # the stacked adjacency keeps the emptied table alive: the response
+        # is dropped there instead of taking the default table
+        table = self.tables[1 if is_ip6 else 0]
+        self.assertTrue(table.query_vpp_config())
+        init = peer.mk_handshake(self.pg1, is_ip6=is_ip6)
+        self.send_and_assert_no_replies(self.pg1, [init], timeout=0.5)
+
+        # and the table goes away with the last user
+        r1.remove_vpp_config()
+        peer.remove_vpp_config()
+        wg0.remove_vpp_config()
+        self.assertFalse(table.query_vpp_config())
+
+    def test_deleted_table_with_route_v4(self):
+        """Peer table deleted under a route via the tunnel (v4)"""
+        self._test_deleted_table_with_route_tmpl(is_ip6=False)
+
+    def test_deleted_table_with_route_v6(self):
+        """Peer table deleted under a route via the tunnel (v6)"""
+        self._test_deleted_table_with_route_tmpl(is_ip6=True)
+
+    def test_persistent_keepalive(self):
+        """Persistent keepalive in the peer table"""
+        wg0, peer = self.mk_wg(False, self.table_id, keepalive=2)
+
+        rxs = self.pg1.get_capture(1, timeout=2)
+        resp = peer.consume_init(rxs[0], self.pg1)
+        rxs = self.send_and_expect_only(self.pg1, [resp], self.pg1, timeout=0.1)
+        self.assertEqual(0, len(peer.decrypt_transport(rxs[0])))
+
+        # nothing else is sent: the next packet is the persistent keepalive
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+        rxs = self.pg1.get_capture(1, timeout=10)
+        self.assertEqual(0, len(peer.decrypt_transport(rxs[0])))
+        self.pg0.assert_nothing_captured(timeout=0.1)
+
+    def test_other_address_family(self):
+        """Handshake in another address family than the tunnel source"""
+        wg0, peer = self.mk_wg(False, self.table_id)
+        self.pg1.get_capture(1, timeout=2)
+
+        # the interface is IPv4, the same handshake over IPv6 is not for it
+        err = "/err/wg6-input/Invalid MAC handshake"
+        base = self.statistics.get_err_counter(err)
+        init = peer.mk_handshake(self.pg1)
+        p = (
+            Ether(dst=self.pg1.local_mac, src=self.pg1.remote_mac)
+            / IPv6(src=self.pg1.remote_ip6, dst=self.pg1.local_ip6)
+            / UDP(sport=self.port + 1, dport=self.port)
+            / init[Wireguard]
+        )
+        self.send_and_assert_no_replies(self.pg1, [p], timeout=0.5)
+        self.assertEqual(base + 1, self.statistics.get_err_counter(err))
+
+        # and the endpoint is still the IPv4 one
+        init = peer.mk_handshake(self.pg1)
+        rxs = self.send_and_expect_only(self.pg1, [init], self.pg1, timeout=0.1)
+        peer.consume_response(rxs[0])
+
+
+class TestWgPeerTableHandoff(TestWgPeerTable):
+    """Wireguard peer table Test Case in multi worker setup"""
+
+    vpp_worker_count = 2

@@ -10850,6 +10850,314 @@ fib_test_sticky (void)
     return 0;
 }
 
+static int
+fib_test_urpf_exempt (void)
+{
+    fib_node_index_t fei_cover, fei_rr, fei_interpose;
+    const test_main_t *tm = &test_main;
+    dpo_id_t interposer = DPO_INVALID;
+    fib_mpls_label_t *l99 = NULL, fml_99 = {
+        .fml_value = 99,
+    };
+    int res = 0;
+
+    const int entry_pool_size = fib_entry_pool_size();
+    const int path_list_pool_size = fib_path_list_pool_size();
+    const int urpf_pool_size = pool_elts(fib_urpf_list_pool);
+
+    const fib_prefix_t pfx_20_s_8 = {
+        .fp_len = 8,
+        .fp_proto = FIB_PROTOCOL_IP4,
+        .fp_addr.ip4.as_u32 = clib_host_to_net_u32(0x14000000),
+    };
+    const fib_prefix_t pfx_20_1_s_16 = {
+        .fp_len = 16,
+        .fp_proto = FIB_PROTOCOL_IP4,
+        .fp_addr.ip4.as_u32 = clib_host_to_net_u32(0x14010000),
+    };
+    const fib_prefix_t pfx_20_1_1_1_s_32 = {
+        .fp_len = 32,
+        .fp_proto = FIB_PROTOCOL_IP4,
+        .fp_addr.ip4.as_u32 = clib_host_to_net_u32(0x14010101),
+    };
+    const fib_prefix_t pfx_20_1_1_2_s_32 = {
+        .fp_len = 32,
+        .fp_proto = FIB_PROTOCOL_IP4,
+        .fp_addr.ip4.as_u32 = clib_host_to_net_u32(0x14010102),
+    };
+    const fib_route_path_t attached = {
+        .frp_proto = DPO_PROTO_IP4,
+        .frp_sw_if_index = tm->hw[0]->sw_if_index,
+        .frp_fib_index = ~0,
+        .frp_weight = 1,
+    };
+    fib_route_path_t *r_paths = NULL;
+
+    vec_add1(r_paths, attached);
+    vec_add1(l99, fml_99);
+    mpls_label_dpo_create(l99, MPLS_EOS, DPO_PROTO_IP4,
+                          MPLS_LABEL_DPO_FLAG_NONE,
+                          punt_dpo_get(DPO_PROTO_MPLS),
+                          &interposer);
+
+    fei_cover = fib_table_entry_special_add(0, &pfx_20_s_8,
+                                            FIB_SOURCE_API,
+                                            (FIB_ENTRY_FLAG_DROP |
+                                             FIB_ENTRY_FLAG_LOOSE_URPF_EXEMPT));
+    fei_rr = fib_table_entry_special_add(0, &pfx_20_1_1_1_s_32,
+                                         FIB_SOURCE_RR,
+                                         FIB_ENTRY_FLAG_NONE);
+    fei_interpose = fib_table_entry_special_dpo_add(
+        0, &pfx_20_1_1_2_s_32, FIB_SOURCE_INTERPOSE,
+        (FIB_ENTRY_FLAG_INTERPOSE | FIB_ENTRY_FLAG_LOOSE_URPF_EXEMPT),
+        &interposer);
+
+    FIB_TEST(!fib_test_urpf_is_equal(fei_cover, FIB_FORW_CHAIN_TYPE_UNICAST_IP4, 1, 0),
+             "the cover is exempt");
+    FIB_TEST(!fib_test_urpf_is_equal(fei_rr, FIB_FORW_CHAIN_TYPE_UNICAST_IP4, 1, 0),
+             "RR entry is exempt like its cover");
+    FIB_TEST(!fib_test_urpf_is_equal(fei_interpose, FIB_FORW_CHAIN_TYPE_UNICAST_IP4, 1, 0),
+             "interpose entry is exempt");
+
+    fib_table_entry_special_dpo_update(0, &pfx_20_s_8,
+                                       FIB_SOURCE_API,
+                                       FIB_ENTRY_FLAG_DROP,
+                                       drop_dpo_get(DPO_PROTO_IP4));
+    FIB_TEST(!fib_test_urpf_is_equal(fei_rr, FIB_FORW_CHAIN_TYPE_UNICAST_IP4, 0),
+             "RR entry is not exempt when its cover is not");
+    FIB_TEST(!fib_test_urpf_is_equal(fei_interpose, FIB_FORW_CHAIN_TYPE_UNICAST_IP4, 1, 0),
+             "interpose entry keeps its own exemption");
+
+    fib_table_entry_special_dpo_update(0, &pfx_20_s_8,
+                                       FIB_SOURCE_API,
+                                       (FIB_ENTRY_FLAG_DROP |
+                                        FIB_ENTRY_FLAG_LOOSE_URPF_EXEMPT),
+                                       drop_dpo_get(DPO_PROTO_IP4));
+    FIB_TEST(!fib_test_urpf_is_equal(fei_rr, FIB_FORW_CHAIN_TYPE_UNICAST_IP4, 1, 0),
+             "RR entry is exempt again");
+
+    fib_table_entry_special_add(0, &pfx_20_1_s_16,
+                                FIB_SOURCE_SPECIAL,
+                                FIB_ENTRY_FLAG_DROP);
+    FIB_TEST(!fib_test_urpf_is_equal(fei_rr, FIB_FORW_CHAIN_TYPE_UNICAST_IP4, 0),
+             "RR entry follows a new cover that is not exempt");
+    fib_table_entry_special_remove(0, &pfx_20_1_s_16, FIB_SOURCE_SPECIAL);
+    FIB_TEST(!fib_test_urpf_is_equal(fei_rr, FIB_FORW_CHAIN_TYPE_UNICAST_IP4, 1, 0),
+             "RR entry follows the exempt cover again");
+
+    fib_table_entry_update(0, &pfx_20_s_8, FIB_SOURCE_INTERFACE,
+                           FIB_ENTRY_FLAG_ATTACHED, r_paths);
+    FIB_TEST(!fib_test_urpf_is_equal(fei_rr, FIB_FORW_CHAIN_TYPE_UNICAST_IP4,
+                                     1, tm->hw[0]->sw_if_index),
+             "RR entry uses the interface of an attached cover");
+    FIB_TEST(!(FIB_ENTRY_FLAG_LOOSE_URPF_EXEMPT & fib_entry_get_flags(fei_rr)),
+             "RR entry of an attached cover is not exempt");
+    fib_table_entry_delete(0, &pfx_20_s_8, FIB_SOURCE_INTERFACE);
+    FIB_TEST(!fib_test_urpf_is_equal(fei_rr, FIB_FORW_CHAIN_TYPE_UNICAST_IP4, 1, 0),
+             "RR entry is exempt after the attached cover");
+
+    fib_table_entry_special_remove(0, &pfx_20_s_8, FIB_SOURCE_API);
+    FIB_TEST(!fib_test_urpf_is_equal(fei_rr, FIB_FORW_CHAIN_TYPE_UNICAST_IP4, 0),
+             "RR entry is not exempt under the default route");
+
+    fib_table_entry_special_remove(0, &pfx_20_1_1_2_s_32, FIB_SOURCE_INTERPOSE);
+    fib_table_entry_special_remove(0, &pfx_20_1_1_1_s_32, FIB_SOURCE_RR);
+    dpo_reset(&interposer);
+    vec_free(r_paths);
+
+    FIB_TEST(entry_pool_size == fib_entry_pool_size(), "no leaked entries");
+    FIB_TEST(path_list_pool_size == fib_path_list_pool_size(), "no leaked PLs");
+    FIB_TEST(urpf_pool_size == pool_elts(fib_urpf_list_pool), "no leaked uRPF lists");
+
+    return (res);
+}
+
+/*
+ * A source that joins an existing entry with a path add forwards through
+ * the paths it adds and nothing else. The source is added with a placeholder
+ * path list, which for entry flags that map to no path list flag is an
+ * exclusive path to a drop with preference 0.
+ */
+static int
+fib_test_join (void)
+{
+    const test_main_t *tm = &test_main;
+    fib_route_path_t *r_paths = NULL;
+    fib_node_index_t fei;
+    int res = 0;
+
+    const int path_list_pool_size = fib_path_list_pool_size();
+    const int path_list_db_size = fib_path_list_db_size();
+    const int entry_pool_size = fib_entry_pool_size();
+
+    fib_table_bind (FIB_PROTOCOL_IP4, tm->hw[0]->sw_if_index, 0);
+
+    const fib_prefix_t pfx_1_1_1_1_s_32 = {
+        .fp_len = 32,
+        .fp_proto = FIB_PROTOCOL_IP4,
+        .fp_addr = {
+            .ip4.as_u32 = clib_host_to_net_u32(0x01010101),
+        },
+    };
+    const ip46_address_t nh_10_10_10_1 = {
+        .ip4.as_u32 = clib_host_to_net_u32(0x0a0a0a01),
+    };
+    const ip46_address_t nh_10_10_10_2 = {
+        .ip4.as_u32 = clib_host_to_net_u32(0x0a0a0a02),
+    };
+    const ip46_address_t nh_10_10_10_3 = {
+        .ip4.as_u32 = clib_host_to_net_u32(0x0a0a0a03),
+    };
+    adj_index_t ai_1 = adj_nbr_add_or_lock(FIB_PROTOCOL_IP4,
+                                           VNET_LINK_IP4,
+                                           &nh_10_10_10_1,
+                                           tm->hw[0]->sw_if_index);
+    adj_index_t ai_2 = adj_nbr_add_or_lock(FIB_PROTOCOL_IP4,
+                                           VNET_LINK_IP4,
+                                           &nh_10_10_10_2,
+                                           tm->hw[0]->sw_if_index);
+    adj_index_t ai_3 = adj_nbr_add_or_lock(FIB_PROTOCOL_IP4,
+                                           VNET_LINK_IP4,
+                                           &nh_10_10_10_3,
+                                           tm->hw[0]->sw_if_index);
+    fib_test_lb_bucket_t adj_o_1 = {
+        .type = FT_LB_ADJ,
+        .adj = {
+            .adj = ai_1,
+        },
+    };
+    fib_test_lb_bucket_t adj_o_2 = {
+        .type = FT_LB_ADJ,
+        .adj = {
+            .adj = ai_2,
+        },
+    };
+    fib_test_lb_bucket_t adj_o_3 = {
+        .type = FT_LB_ADJ,
+        .adj = {
+            .adj = ai_3,
+        },
+    };
+
+    /*
+     * the entry exists with the API source
+     */
+    fei = fib_table_entry_path_add(0,
+                                   &pfx_1_1_1_1_s_32,
+                                   FIB_SOURCE_API,
+                                   FIB_ENTRY_FLAG_NONE,
+                                   DPO_PROTO_IP4,
+                                   &nh_10_10_10_1,
+                                   tm->hw[0]->sw_if_index,
+                                   ~0,
+                                   1,
+                                   NULL,
+                                   FIB_ROUTE_PATH_FLAG_NONE);
+    FIB_TEST(!fib_test_validate_entry(fei,
+                                      FIB_FORW_CHAIN_TYPE_UNICAST_IP4,
+                                      1,
+                                      &adj_o_1),
+             "1.1.1.1/32 via 10.10.10.1");
+
+    /*
+     * the SR source, better than the API source, joins it, with an entry
+     * flag that maps to no path list flag. Only its own path forwards.
+     */
+    fei = fib_table_entry_path_add(0,
+                                   &pfx_1_1_1_1_s_32,
+                                   FIB_SOURCE_SR,
+                                   FIB_ENTRY_FLAG_LOOSE_URPF_EXEMPT,
+                                   DPO_PROTO_IP4,
+                                   &nh_10_10_10_2,
+                                   tm->hw[0]->sw_if_index,
+                                   ~0,
+                                   1,
+                                   NULL,
+                                   FIB_ROUTE_PATH_FLAG_NONE);
+    FIB_TEST(!fib_test_validate_entry(fei,
+                                      FIB_FORW_CHAIN_TYPE_UNICAST_IP4,
+                                      1,
+                                      &adj_o_2),
+             "1.1.1.1/32 joined via 10.10.10.2 only");
+
+    /*
+     * a second path add from the same source adds to its paths
+     */
+    fei = fib_table_entry_path_add(0,
+                                   &pfx_1_1_1_1_s_32,
+                                   FIB_SOURCE_SR,
+                                   FIB_ENTRY_FLAG_LOOSE_URPF_EXEMPT,
+                                   DPO_PROTO_IP4,
+                                   &nh_10_10_10_3,
+                                   tm->hw[0]->sw_if_index,
+                                   ~0,
+                                   1,
+                                   NULL,
+                                   FIB_ROUTE_PATH_FLAG_NONE);
+    FIB_TEST(!fib_test_validate_entry(fei,
+                                      FIB_FORW_CHAIN_TYPE_UNICAST_IP4,
+                                      2,
+                                      &adj_o_2,
+                                      &adj_o_3),
+             "1.1.1.1/32 via 10.10.10.2 and 10.10.10.3");
+
+    fib_table_entry_delete(0, &pfx_1_1_1_1_s_32, FIB_SOURCE_SR);
+    FIB_TEST(!fib_test_validate_entry(fei,
+                                      FIB_FORW_CHAIN_TYPE_UNICAST_IP4,
+                                      1,
+                                      &adj_o_1),
+             "1.1.1.1/32 back via 10.10.10.1");
+
+    /*
+     * join again with a path of preference 1. The placeholder's preference
+     * is 0, so next to it, it would take all the traffic.
+     */
+    fib_route_path_t r_path = {
+        .frp_proto = DPO_PROTO_IP4,
+        .frp_addr = nh_10_10_10_2,
+        .frp_sw_if_index = tm->hw[0]->sw_if_index,
+        .frp_fib_index = ~0,
+        .frp_weight = 1,
+        .frp_preference = 1,
+        .frp_flags = FIB_ROUTE_PATH_FLAG_NONE,
+    };
+    vec_add1(r_paths, r_path);
+
+    fei = fib_table_entry_path_add2(0,
+                                    &pfx_1_1_1_1_s_32,
+                                    FIB_SOURCE_SR,
+                                    FIB_ENTRY_FLAG_LOOSE_URPF_EXEMPT,
+                                    r_paths);
+    FIB_TEST(!fib_test_validate_entry(fei,
+                                      FIB_FORW_CHAIN_TYPE_UNICAST_IP4,
+                                      1,
+                                      &adj_o_2),
+             "1.1.1.1/32 joined via preference 1 path to 10.10.10.2");
+
+    /*
+     * cleanup
+     */
+    fib_table_entry_delete(0, &pfx_1_1_1_1_s_32, FIB_SOURCE_SR);
+    fib_table_entry_delete(0, &pfx_1_1_1_1_s_32, FIB_SOURCE_API);
+    FIB_TEST((FIB_NODE_INDEX_INVALID ==
+              fib_table_lookup_exact_match(0, &pfx_1_1_1_1_s_32)),
+             "1.1.1.1/32 removed");
+
+    vec_free(r_paths);
+    adj_unlock(ai_3);
+    adj_unlock(ai_2);
+    adj_unlock(ai_1);
+
+    FIB_TEST((path_list_db_size == fib_path_list_db_size()),
+             "path list DB population:%d", fib_path_list_db_size());
+    FIB_TEST((path_list_pool_size == fib_path_list_pool_size()),
+             "path list pool size is %d", fib_path_list_pool_size());
+    FIB_TEST((entry_pool_size == fib_entry_pool_size()),
+             "entry pool size is %d", fib_entry_pool_size());
+
+    return (res);
+}
+
 static clib_error_t *
 fib_test (vlib_main_t * vm,
           unformat_input_t * input,
@@ -10911,6 +11219,14 @@ fib_test (vlib_main_t * vm,
     {
         res += fib_test_sticky();
     }
+    else if (unformat (input, "urpf"))
+    {
+        res += fib_test_urpf_exempt();
+    }
+    else if (unformat (input, "join"))
+    {
+        res += fib_test_join();
+    }
     else
     {
         res += fib_test_v4();
@@ -10920,6 +11236,8 @@ fib_test (vlib_main_t * vm,
         res += fib_test_pref();
         res += fib_test_label();
         res += fib_test_inherit();
+        res += fib_test_urpf_exempt();
+        res += fib_test_join();
         res += lfib_test();
 
         /*

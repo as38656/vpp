@@ -745,12 +745,30 @@ lcp_router_mk_mac_addr (const struct nl_addr *rna, mac_address_t *mac)
   mac_address_from_bytes (mac, nl_addr_get_binary_addr (rna));
 }
 
+static int
+lcp_router_pair_has_neighbors (const lcp_itf_pair_t *lip)
+{
+  return lip->lip_host_type != LCP_ITF_HOST_TUN;
+}
+
+static u32
+lcp_router_neigh_sw_if_index (struct rtnl_neigh *rn)
+{
+  u32 host = rtnl_neigh_get_ifindex (rn);
+  index_t lipi = lcp_itf_pair_find_by_vif (host);
+
+  if (INDEX_INVALID != lipi && !lcp_router_pair_has_neighbors (lcp_itf_pair_get (lipi)))
+    return ~0;
+
+  return lcp_router_intf_h2p (host);
+}
+
 static void
 lcp_router_neigh_del (struct rtnl_neigh *rn)
 {
   u32 sw_if_index;
 
-  sw_if_index = lcp_router_intf_h2p (rtnl_neigh_get_ifindex (rn));
+  sw_if_index = lcp_router_neigh_sw_if_index (rn);
 
   if (~0 != sw_if_index)
     {
@@ -804,7 +822,7 @@ lcp_router_neigh_add (struct rtnl_neigh *rn)
 {
   u32 sw_if_index;
 
-  sw_if_index = lcp_router_intf_h2p (rtnl_neigh_get_ifindex (rn));
+  sw_if_index = lcp_router_neigh_sw_if_index (rn);
 
   if (~0 != sw_if_index)
     {
@@ -869,7 +887,7 @@ static walk_rc_t
 lcp_router_neighbor_mark (index_t index, void *ctx)
 {
   lcp_itf_pair_t *lip = lcp_itf_pair_get (index);
-  if (!lip)
+  if (!lip || !lcp_router_pair_has_neighbors (lip))
     return WALK_CONTINUE;
 
   ip_neighbor_walk (AF_IP4, lip->lip_phy_sw_if_index, ip_neighbor_mark_one, 0);

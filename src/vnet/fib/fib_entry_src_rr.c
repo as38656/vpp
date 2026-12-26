@@ -111,6 +111,41 @@ fib_entry_src_rr_use_covers_pl (fib_entry_src_t *src,
     vec_free(entries);
 }
 
+static void
+fib_entry_src_rr_inherit_urpf_exempt (fib_entry_src_t *src,
+                                      const fib_entry_t *cover)
+{
+    if (src->fes_entry_flags & FIB_ENTRY_FLAG_INTERPOSE)
+        return;
+
+    src->fes_entry_flags &= ~FIB_ENTRY_FLAG_LOOSE_URPF_EXEMPT;
+
+    if (src->fes_pl == cover->fe_parent)
+        src->fes_entry_flags |= (fib_entry_get_flags_i(cover) &
+                                 FIB_ENTRY_FLAG_LOOSE_URPF_EXEMPT);
+}
+
+static void
+fib_entry_src_rr_resolve_via_cover (fib_entry_src_t *src,
+                                    const fib_entry_t *fib_entry,
+                                    const fib_entry_t *cover)
+{
+    /*
+     * if the cover is attached then install an attached-host path
+     * (like an adj-fib). Otherwise inherit the forwarding from the cover
+     */
+    if (FIB_ENTRY_FLAG_ATTACHED & fib_entry_get_flags_i(cover))
+    {
+	fib_entry_src_rr_resolve_via_connected(src, fib_entry, cover);
+    }
+    else
+    {
+        fib_entry_src_rr_use_covers_pl(src, fib_entry, cover);
+    }
+
+    fib_entry_src_rr_inherit_urpf_exempt(src, cover);
+}
+
 /*
  * Source activation. Called when the source is the new best source on the entry
  */
@@ -144,18 +179,7 @@ fib_entry_src_rr_activate (fib_entry_src_t *src,
     src->u.rr.fesr_sibling =
 	fib_entry_cover_track(cover, fib_entry_get_index(fib_entry));
 
-    /*
-     * if the cover is attached then install an attached-host path
-     * (like an adj-fib). Otherwise inherit the forwarding from the cover
-     */
-    if (FIB_ENTRY_FLAG_ATTACHED & fib_entry_get_flags_i(cover))
-    {
-	fib_entry_src_rr_resolve_via_connected(src, fib_entry, cover);
-    }
-    else
-    {
-        fib_entry_src_rr_use_covers_pl(src, fib_entry, cover);
-    }
+    fib_entry_src_rr_resolve_via_cover(src, fib_entry, cover);
     fib_path_list_lock(src->fes_pl);
 
     /*
@@ -265,18 +289,7 @@ fib_entry_src_rr_cover_update (fib_entry_src_t *src,
     cover = fib_entry_get(src->u.rr.fesr_cover);
     old_path_list = src->fes_pl;
 
-    /*
-     * if the ocver is attached then install an attached-host path
-     * (like an adj-fib). Otherwise inherit the forwarding from the cover
-     */
-    if (FIB_ENTRY_FLAG_ATTACHED & fib_entry_get_flags_i(cover))
-    {
-	fib_entry_src_rr_resolve_via_connected(src, fib_entry, cover);
-    }
-    else
-    {
-        fib_entry_src_rr_use_covers_pl(src, fib_entry, cover);
-    }
+    fib_entry_src_rr_resolve_via_cover(src, fib_entry, cover);
     fib_path_list_lock(src->fes_pl);
     fib_path_list_unlock(old_path_list);
 

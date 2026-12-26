@@ -341,6 +341,8 @@ wg_calc_checksum (vlib_main_t *vm, vlib_buffer_t *b)
 	(ip6_header_t *) ((u8 *) vlib_buffer_get_current (b));
       udp_header_t *udp = ip6_next_header (ip6);
       udp->checksum = ip6_tcp_udp_icmp_compute_checksum (vm, b, ip6, &bogus);
+      if (udp->checksum == 0)
+	udp->checksum = 0xffff;
     }
 }
 
@@ -414,6 +416,7 @@ wg_output_tun_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 
       if (PREDICT_FALSE (last_adj_index != adj_index))
 	{
+	  last_adj_index = ~0;
 	  peeri = wg_peer_get_by_adj_index (adj_index);
 	  if (peeri == INDEX_INVALID)
 	    {

@@ -156,6 +156,11 @@ wg_handshake_process (vlib_main_t *vm, wg_main_t *wmp, vlib_buffer_t *b,
 
   message_header_t *header = current_b_data;
 
+  /* The sender is not authenticated yet, so a cookie reply can only go back
+   * through the FIB the handshake was delivered in (set by ip[46]-local),
+   * which is a FIB of the address family the handshake came in */
+  u32 rx_fib_index = vnet_buffer (b)->ip.fib_index;
+
   if (PREDICT_FALSE (header->type == MESSAGE_HANDSHAKE_COOKIE))
     {
       message_handshake_cookie_t *packet =
@@ -192,6 +197,13 @@ wg_handshake_process (vlib_main_t *vm, wg_main_t *wmp, vlib_buffer_t *b,
       if (NULL == wg_if)
 	continue;
 
+      /* An interface answers only in the family of its source address */
+      if (is_ip4 != (AF_IP4 == ip_addr_version (&wg_if->src_ip)))
+	{
+	  wg_if = NULL;
+	  continue;
+	}
+
       under_load = wg_if_is_under_load (vm, wg_if);
       mac_state = cookie_checker_validate_macs (
 	vm, &wg_if->cookie_checker, macs, current_b_data, len, under_load,
@@ -227,10 +239,9 @@ wg_handshake_process (vlib_main_t *vm, wg_main_t *wmp, vlib_buffer_t *b,
 	if (packet_needs_cookie)
 	  {
 
-	    if (!wg_send_handshake_cookie (vm, message->sender_index,
-					   &wg_if->cookie_checker, macs,
-					   &ip_addr_46 (&wg_if->src_ip),
-					   wg_if->port, &src_ip, udp_src_port))
+	    if (!wg_send_handshake_cookie (vm, message->sender_index, &wg_if->cookie_checker, macs,
+					   &ip_addr_46 (&wg_if->src_ip), wg_if->port, &src_ip,
+					   udp_src_port, is_ip4, rx_fib_index))
 	      return WG_INPUT_ERROR_COOKIE_SEND;
 
 	    return WG_INPUT_ERROR_NONE;
@@ -264,10 +275,9 @@ wg_handshake_process (vlib_main_t *vm, wg_main_t *wmp, vlib_buffer_t *b,
 
 	if (packet_needs_cookie)
 	  {
-	    if (!wg_send_handshake_cookie (vm, resp->sender_index,
-					   &wg_if->cookie_checker, macs,
-					   &ip_addr_46 (&wg_if->src_ip),
-					   wg_if->port, &src_ip, udp_src_port))
+	    if (!wg_send_handshake_cookie (vm, resp->sender_index, &wg_if->cookie_checker, macs,
+					   &ip_addr_46 (&wg_if->src_ip), wg_if->port, &src_ip,
+					   udp_src_port, is_ip4, rx_fib_index))
 	      return WG_INPUT_ERROR_COOKIE_SEND;
 
 	    return WG_INPUT_ERROR_NONE;
@@ -394,6 +404,7 @@ wg_input_post_process (vlib_main_t *vm, vlib_buffer_t *b, u16 *next,
   if (allowed)
     {
       vnet_buffer (b)->sw_if_index[VLIB_RX] = peer->wg_sw_if_index;
+      vnet_buffer (b)->sw_if_index[VLIB_TX] = (u32) ~0;
       next[0] =
 	is_ip4_inner ? WG_INPUT_NEXT_IP4_INPUT : WG_INPUT_NEXT_IP6_INPUT;
     }
