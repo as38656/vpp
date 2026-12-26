@@ -15,6 +15,7 @@ from framework import VppTestCase
 from test_wireguard import VppWgInterface, VppWgPeer
 from vpp_gre_interface import VppGreInterface
 from vpp_ip_route import VppIpRoute, VppIpTable, VppRoutePath
+from vpp_ipip_tun_interface import VppIpIpTunInterface
 from vpp_papi import VppEnum
 from vpp_srv6 import (
     SRv6LocalSIDBehaviors,
@@ -259,6 +260,24 @@ class TestSRv6Gre(SRv6TunnelTests, SRv6UnderlayBase):
         return (
             lambda p: self.outer_header(outer6) / GRE() / p,
             lambda p: p[GRE].payload,
+        )
+
+
+@unittest.skipIf("ipip" in config.excluded_plugins, "Exclude IPIP plugin tests")
+class TestSRv6Ipip(SRv6TunnelTests, SRv6UnderlayBase):
+    """IPIP over SRv6 Test Case"""
+
+    def setup_tunnel(self, outer6, overlay_table):
+        tunnel = VppIpIpTunInterface(
+            self,
+            self.pg1,
+            *self.underlay_addresses(outer6),
+            table_id=self.underlay_table,
+        ).add_vpp_config()
+        self.bind_overlay(tunnel, overlay_table)
+        return (
+            lambda p: self.outer_header(outer6) / p,
+            lambda p: p.payload,
         )
 
 

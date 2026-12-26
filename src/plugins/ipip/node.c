@@ -144,6 +144,7 @@ ipip_input (vlib_main_t * vm, vlib_node_runtime_t * node,
 
 	  len = vlib_buffer_length_in_chain (vm, b0);
 	  vnet_buffer (b0)->sw_if_index[VLIB_RX] = tunnel_sw_if_index;
+	  vnet_buffer (b0)->sw_if_index[VLIB_TX] = (u32) ~0;
 
 	  if (inner_protocol0 == IP_PROTOCOL_IPV6)
 	    {
