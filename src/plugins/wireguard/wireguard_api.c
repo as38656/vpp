@@ -442,23 +442,26 @@ wg_api_send_peer_event (vl_api_registration_t *rp, index_t peer_index, wg_peer_f
 
 typedef struct
 {
-  index_t peeri;
+  wg_peer_ref_t peer;
   wg_peer_flags flags;
 } wg_api_peer_event_args_t;
 
 static void
 wg_api_peer_event_cb (wg_api_peer_event_args_t *args)
 {
-  wg_peer_t *peer = wg_peer_get (args->peeri);
+  wg_peer_t *peer = wg_peer_get_by_ref (&args->peer);
   vpe_client_registration_t *api_client;
   vl_api_registration_t *rp;
+
+  if (NULL == peer)
+    return;
 
   pool_foreach (api_client, peer->api_clients)
     {
       rp = vl_api_client_index_to_registration (api_client->client_index);
       if (rp)
 	{
-	  wg_api_send_peer_event (rp, args->peeri, args->flags);
+	  wg_api_send_peer_event (rp, args->peer.peeri, args->flags);
 	}
     };
 }
@@ -467,7 +470,7 @@ void
 wg_api_peer_event (index_t peeri, wg_peer_flags flags)
 {
   wg_api_peer_event_args_t args = {
-    .peeri = peeri,
+    .peer = wg_peer_get_ref (wg_peer_get (peeri)),
     .flags = flags,
   };
 

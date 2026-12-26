@@ -57,6 +57,12 @@ typedef enum
   WG_PEER_ESTABLISHED = 0x2,
 } wg_peer_flags;
 
+typedef struct wg_peer_ref_t_
+{
+  index_t peeri;
+  u32 generation;
+} wg_peer_ref_t;
+
 typedef struct wg_peer
 {
   noise_remote_t remote;
@@ -79,6 +85,8 @@ typedef struct wg_peer
 
   /* The WG interface this peer is attached to */
   u32 wg_sw_if_index;
+
+  u32 generation;
 
   /* API client registered for events */
   vpe_client_registration_t *api_clients;
@@ -155,6 +163,27 @@ static inline wg_peer_t *
 wg_peer_get (index_t peeri)
 {
   return (pool_elt_at_index (wg_peer_pool, peeri));
+}
+
+static inline wg_peer_ref_t
+wg_peer_get_ref (const wg_peer_t *peer)
+{
+  return ((wg_peer_ref_t) {
+    .peeri = peer - wg_peer_pool,
+    .generation = peer->generation,
+  });
+}
+
+static inline wg_peer_t *
+wg_peer_get_by_ref (const wg_peer_ref_t *ref)
+{
+  wg_peer_t *peer;
+
+  if (pool_is_free_index (wg_peer_pool, ref->peeri))
+    return (NULL);
+
+  peer = wg_peer_get (ref->peeri);
+  return (peer->generation == ref->generation ? peer : NULL);
 }
 
 static inline index_t

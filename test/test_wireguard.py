@@ -3891,6 +3891,69 @@ class TestWgPeerUpdate(VppTestCase):
         changed.verify()
         self.verify_others(changed)
 
+    def exec_in_a_row(self, commands):
+        path = os.path.join(self.tempdir, "commands.txt")
+        with open(path, "w") as f:
+            f.write("\n".join(commands) + "\n")
+        self.logger.info(self.vapi.cli("exec %s" % path))
+        for intf, worker in self._pcaps:
+            intf.wait_for_pg_stop()
+            self.vapi.cli("packet-generator delete %s" % intf.get_cap_name(worker))
+        self._pcaps.clear()
+
+    def test_remove_while_sending(self):
+        """Remove a peer right after it starts to send"""
+        removed = self.customers.pop(0)
+        removed.replace_peer()
+        removed.connect()
+        self.sleep(2 * HANDSHAKE_JITTER)
+
+        self.pg0.add_stream(removed.packets_to_tunnel(), worker=self.worker_of(1))
+        self.pg_enable_capture(self.pg_interfaces)
+        self.exec_in_a_row(
+            [
+                "packet-generator enable",
+                "wireguard peer remove %d" % removed.peer.index,
+            ]
+        )
+        self.verify_others(removed)
+
+    def test_replace_while_roaming(self):
+        """Replace a peer right after its endpoint changes"""
+        changed = self.customers[0]
+        changed.replace_peer()
+        changed.connect()
+        host = self.pg1.remote_hosts[self.n_customers]
+        old = changed.peer
+        old.change_endpoint(changed.endpoint_of(host), self.port + 100)
+        inner = (
+            IP(src=changed.inner_ip4, dst=self.pg0.remote_ip4)
+            / UDP(sport=222, dport=223)
+            / Raw(b"\x00" * 32)
+        )
+        self.pg1.add_stream(
+            [changed.mk_encapped(inner)], worker=self.worker_of(changed.index)
+        )
+        self.pg_enable_capture(self.pg_interfaces)
+
+        new = changed.new_peer()
+        self.exec_in_a_row(
+            [
+                "packet-generator enable",
+                "wireguard peer remove %d" % old.index,
+                "wireguard peer add %s public-key %s endpoint %s dst-port %d %s"
+                % (
+                    changed.itf.name,
+                    base64.b64encode(new.public_key_bytes()).decode(),
+                    new.endpoint,
+                    new.port,
+                    " ".join("allowed-ip %s" % ip for ip in new.allowed_ips),
+                ),
+            ]
+        )
+        self.assertTrue(new.query_vpp_config())
+        self.verify_others(changed)
+
 
 class TestWgPeerUpdateHandoff(TestWgPeerUpdate):
     """Wireguard peer update Test Case in multi worker setup"""

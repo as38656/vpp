@@ -20,6 +20,8 @@ index_t *wg_peer_by_adj_index;
 
 static adj_delegate_type_t wg_peer_adj_delegate_type;
 
+static u32 wg_peer_last_generation;
+
 static void
 wg_peer_endpoint_reset (wg_peer_endpoint_t * ep)
 {
@@ -460,7 +462,7 @@ wg_peer_update_endpoint (index_t peeri, const ip46_address_t *addr, u16 port)
 
 typedef struct wg_peer_upd_ep_args_t_
 {
-  index_t peeri;
+  wg_peer_ref_t peer;
   ip46_address_t addr;
   u16 port;
 } wg_peer_upd_ep_args_t;
@@ -468,7 +470,10 @@ typedef struct wg_peer_upd_ep_args_t_
 static void
 wg_peer_update_endpoint_thread_fn (wg_peer_upd_ep_args_t *args)
 {
-  wg_peer_update_endpoint (args->peeri, &args->addr, args->port);
+  if (NULL == wg_peer_get_by_ref (&args->peer))
+    return;
+
+  wg_peer_update_endpoint (args->peer.peeri, &args->addr, args->port);
 }
 
 void
@@ -476,7 +481,7 @@ wg_peer_update_endpoint_from_mt (index_t peeri, const ip46_address_t *addr,
 				 u16 port)
 {
   wg_peer_upd_ep_args_t args = {
-    .peeri = peeri,
+    .peer = wg_peer_get_ref (wg_peer_get (peeri)),
     .port = port,
   };
 
@@ -516,6 +521,7 @@ wg_peer_add (u32 tun_sw_if_index, const u8 preshared_key[NOISE_SYMMETRIC_KEY_LEN
     return (VNET_API_ERROR_LIMIT_EXCEEDED);
 
   pool_get_zero (wg_peer_pool, peer);
+  peer->generation = ++wg_peer_last_generation;
 
   wg_peer_init (vm, peer);
 
