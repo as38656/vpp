@@ -3787,6 +3787,32 @@ class TestWgPeerUpdate(VppTestCase):
         added.verify()
         self.verify_others(added)
 
+    def test_remove_interface(self):
+        """Remove an interface that shares its port with others"""
+        removed = self.customers.pop(2)
+        removed.remove_routes()
+        removed.peer.remove_vpp_config()
+        removed.itf.remove_vpp_config()
+        for c in self.customers:
+            c.connect()
+            c.verify()
+
+    def test_add_peer_to_reused_index(self):
+        """Add a peer to an interface that has the index of a removed one"""
+        removed = self.customers.pop(0)
+        removed.remove_routes()
+        removed.peer.remove_vpp_config()
+        removed.itf.remove_vpp_config()
+        loopback = self.create_loopback_interfaces(1)[0]
+        self.assertEqual(loopback.sw_if_index, removed.itf.sw_if_index)
+        added = VppWgInterface(self, self.pg1.local_ip4, self.port).add_vpp_config()
+
+        peer = removed.new_peer()
+        with self.vapi.assert_negative_api_retval():
+            peer.add_vpp_config()
+        added.remove_vpp_config()
+        self.verify_others(removed)
+
     def test_change_endpoint(self):
         """Change the endpoint of a peer"""
         self.swap_adjacencies()
