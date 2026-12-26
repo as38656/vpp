@@ -225,8 +225,8 @@ class VppWgPeer(VppObject):
                 and p.peer.sw_if_index == self.itf.sw_if_index
                 and len(self.allowed_ips) == p.peer.n_allowed_ips
             ):
-                self.allowed_ips.sort()
-                p.peer.allowed_ips.sort()
+                self.allowed_ips.sort(key=str)
+                p.peer.allowed_ips.sort(key=str)
 
                 for a1, a2 in zip(self.allowed_ips, p.peer.allowed_ips):
                     if str(a1) != str(a2):
