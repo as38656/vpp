@@ -40,7 +40,7 @@ from template_ipsec import (
 from test_ipsec_tun_if_esp import TemplateIpsecItf4
 from config import config
 from vpp_ip_route import FibPathType
-from vpp_neighbor import VppNeighbor, find_nbr
+from vpp_neighbor import find_nbr
 from vpp_papi import VppEnum
 from vpp_qemu_utils import (
     add_namespace_route,
@@ -821,9 +821,18 @@ class TestLinuxCPRoutes(TestLinuxCPNetNSBase):
         lcp_rt = [
             s.src.id for s in self.vapi.fib_source_dump() if s.src.name == "lcp-rt"
         ][0]
-        VppNeighbor(
-            self, self.lo_interfaces[0].sw_if_index, "de:ad:be:ef:00:01", "10.10.1.44"
-        ).add_vpp_config()
+        add_namespace_neighbor(
+            self.ns_name, "hloop0", "10.10.1.44", "de:ad:be:ef:00:01"
+        )
+        self.addCleanup(del_namespace_neighbor, self.ns_name, "hloop0", "10.10.1.44")
+        for _ in range(50):
+            if find_nbr(
+                self, self.lo_interfaces[0].sw_if_index, "10.10.1.44", is_static=1
+            ):
+                break
+            self.sleep(0.1)
+        else:
+            self.fail("the neighbor of Linux is not in VPP")
         self.verify_paths(
             "10.10.1.44/32",
             dict(
