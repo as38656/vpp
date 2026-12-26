@@ -3,6 +3,7 @@
  * Copyright (c) 2020 Cisco and/or its affiliates.
  */
 
+#include <vnet/adj/adj_delegate.h>
 #include <vnet/adj/adj_midchain.h>
 #include <vnet/fib/fib_table.h>
 #include <wireguard/wireguard_peer.h>
@@ -16,6 +17,8 @@
 wg_peer_t *wg_peer_pool;
 
 index_t *wg_peer_by_adj_index;
+
+static adj_delegate_type_t wg_peer_adj_delegate_type;
 
 static void
 wg_peer_endpoint_reset (wg_peer_endpoint_t * ep)
@@ -39,6 +42,67 @@ wg_peer_adj_reset_stacking (adj_index_t ai)
 }
 
 static void
+wg_peer_adj_forget (index_t peeri, adj_index_t ai)
+{
+  vlib_main_t *vm = vlib_get_main ();
+  wg_peer_t *peer = wg_peer_get (peeri);
+  u32 pos = vec_search (peer->adj_indices, ai);
+
+  ASSERT (~0 != pos);
+
+  vlib_worker_thread_barrier_sync (vm);
+  vec_del1 (peer->adj_indices, pos);
+  wg_peer_by_adj_index[ai] = INDEX_INVALID;
+  vlib_worker_thread_barrier_release (vm);
+}
+
+static void
+wg_peer_adj_unbind (adj_index_t ai)
+{
+  index_t peeri = wg_peer_get_by_adj_index (ai);
+
+  if (INDEX_INVALID == peeri)
+    return;
+
+  wg_peer_adj_forget (peeri, ai);
+  adj_delegate_remove (ai, wg_peer_adj_delegate_type);
+  wg_peer_adj_reset_stacking (ai);
+}
+
+static void
+wg_peer_adj_bind (index_t peeri, adj_index_t ai)
+{
+  vlib_main_t *vm = vlib_get_main ();
+  wg_peer_t *peer = wg_peer_get (peeri);
+
+  wg_peer_adj_unbind (ai);
+  adj_delegate_add (adj_get (ai), wg_peer_adj_delegate_type, peeri);
+
+  vlib_worker_thread_barrier_sync (vm);
+  vec_add1 (peer->adj_indices, ai);
+  vec_validate_init_empty (wg_peer_by_adj_index, ai, INDEX_INVALID);
+  wg_peer_by_adj_index[ai] = peeri;
+  vlib_worker_thread_barrier_release (vm);
+}
+
+static void
+wg_peer_adj_delegate_adj_deleted (adj_delegate_t *ad)
+{
+  wg_peer_adj_forget (ad->ad_index, ad->ad_adj_index);
+}
+
+static u8 *
+wg_peer_adj_delegate_format (const adj_delegate_t *ad, u8 *s)
+{
+  return (format (s, "wireguard:[peer:%d]", ad->ad_index));
+}
+
+static const adj_delegate_vft_t wg_peer_adj_delegate_vft = {
+  .adv_format = wg_peer_adj_delegate_format,
+  .adv_adj_deleted = wg_peer_adj_delegate_adj_deleted,
+};
+
+static void
 wg_peer_clear (vlib_main_t * vm, wg_peer_t * peer)
 {
   index_t perri = peer - wg_peer_pool;
@@ -58,14 +122,9 @@ wg_peer_clear (vlib_main_t * vm, wg_peer_t * peer)
   wg_peer_endpoint_reset (&peer->src);
   wg_peer_endpoint_reset (&peer->dst);
 
-  adj_index_t *adj_index;
-  vec_foreach (adj_index, peer->adj_indices)
-    {
-      wg_peer_by_adj_index[*adj_index] = INDEX_INVALID;
+  while (vec_len (peer->adj_indices))
+    wg_peer_adj_unbind (vec_elt (peer->adj_indices, 0));
 
-      if (adj_is_valid (*adj_index))
-	wg_peer_adj_reset_stacking (*adj_index);
-    }
   peer->input_thread_index = ~0;
   peer->output_thread_index = ~0;
   peer->timer_wheel = 0;
@@ -99,9 +158,6 @@ wg_peer_adj_stack (wg_peer_t *peer, adj_index_t ai)
   u32 sw_if_index;
   wg_if_t *wgi;
   fib_protocol_t fib_proto;
-
-  if (!adj_is_valid (ai))
-    return;
 
   adj = adj_get (ai);
   sw_if_index = adj->rewrite_header.sw_if_index;
@@ -284,11 +340,7 @@ wg_peer_if_adj_change (index_t peeri, void *data)
       if (fib_prefix_is_cover_addr_46 (allowed_ip,
 				       &adj->sub_type.nbr.next_hop))
 	{
-	  vec_add1 (peer->adj_indices, *adj_index);
-
-	  vec_validate_init_empty (wg_peer_by_adj_index, *adj_index,
-				   INDEX_INVALID);
-	  wg_peer_by_adj_index[*adj_index] = peeri;
+	  wg_peer_adj_bind (peeri, *adj_index);
 
 	  fixup = wg_peer_get_fixup (peer, adj_get_link_type (*adj_index));
 	  adj_nbr_midchain_update_rewrite (*adj_index, fixup, NULL,
@@ -397,17 +449,12 @@ wg_peer_update_endpoint (index_t peeri, const ip46_address_t *addr, u16 port)
   adj_index_t *adj_index;
   vec_foreach (adj_index, peer->adj_indices)
     {
-      if (adj_is_valid (*adj_index))
-	{
-	  adj_midchain_fixup_t fixup =
-	    wg_peer_get_fixup (peer, adj_get_link_type (*adj_index));
-	  adj_nbr_midchain_update_rewrite (*adj_index, fixup, NULL,
-					   ADJ_FLAG_MIDCHAIN_IP_STACK,
-					   vec_dup (peer->rewrite));
+      adj_midchain_fixup_t fixup = wg_peer_get_fixup (peer, adj_get_link_type (*adj_index));
+      adj_nbr_midchain_update_rewrite (*adj_index, fixup, NULL, ADJ_FLAG_MIDCHAIN_IP_STACK,
+				       vec_dup (peer->rewrite));
 
-	  wg_peer_adj_reset_stacking (*adj_index);
-	  wg_peer_adj_stack (peer, *adj_index);
-	}
+      wg_peer_adj_reset_stacking (*adj_index);
+      wg_peer_adj_stack (peer, *adj_index);
     }
 }
 
@@ -502,6 +549,7 @@ wg_peer_remove (index_t peeri)
 {
   wg_main_t *wmp = &wg_main;
   wg_peer_t *peer = NULL;
+  adj_index_t *adj_indices, *adj_index;
   wg_if_t *wgi;
 
   if (pool_is_free_index (wg_peer_pool, peeri))
@@ -512,9 +560,20 @@ wg_peer_remove (index_t peeri)
   wgi = wg_if_get (wg_if_find_by_sw_if_index (peer->wg_sw_if_index));
   wg_if_peer_remove (wgi, peeri);
 
+  adj_indices = vec_dup (peer->adj_indices);
+  vec_foreach (adj_index, adj_indices)
+    adj_lock (*adj_index);
+
   noise_remote_clear (wmp->vlib_main, &peer->remote);
   wg_peer_clear (wmp->vlib_main, peer);
   pool_put (wg_peer_pool, peer);
+
+  vec_foreach (adj_index, adj_indices)
+    {
+      wg_if_peer_walk (wgi, wg_peer_if_adj_change, adj_index);
+      adj_unlock (*adj_index);
+    }
+  vec_free (adj_indices);
 
   return (0);
 }
@@ -583,3 +642,13 @@ format_wg_peer (u8 * s, va_list * va)
 
   return s;
 }
+
+static clib_error_t *
+wg_peer_module_init (vlib_main_t *vm)
+{
+  wg_peer_adj_delegate_type = adj_delegate_register_new_type (&wg_peer_adj_delegate_vft);
+
+  return (NULL);
+}
+
+VLIB_INIT_FUNCTION (wg_peer_module_init);
