@@ -8,7 +8,7 @@ from ipaddress import ip_address, ip_interface
 
 from scapy.layers.inet import IP, UDP, ICMP
 from scapy.layers.inet6 import IPv6, IPv6ExtHdrSegmentRouting, Raw
-from scapy.layers.l2 import Ether, ARP, Dot3, LLC
+from scapy.layers.l2 import Ether, ARP, Dot3, GRE, LLC
 from scapy.contrib.lacp import LACP
 from scapy.contrib.lldp import (
     LLDPDUChassisID,
@@ -28,7 +28,9 @@ from asfframework import (
     VppTestRunner,
     get_testcase_dirname,
 )
+from vpp_gre_interface import VppGreInterface
 from vpp_ipip_tun_interface import VppIpIpTunInterface
+from vpp_teib import VppTeib
 from template_ipsec import (
     TemplateIpsec,
     IpsecTun4,
@@ -38,9 +40,10 @@ from template_ipsec import (
     IpsecTun4,
 )
 from test_ipsec_tun_if_esp import TemplateIpsecItf4
+from test_wireguard import VppWgInterface, VppWgPeer
 from config import config
 from vpp_ip_route import FibPathType
-from vpp_neighbor import find_nbr
+from vpp_neighbor import VppNeighbor, find_nbr
 from vpp_papi import VppEnum
 from vpp_qemu_utils import (
     add_namespace_route,
@@ -676,6 +679,22 @@ class TestLinuxCPNetNSBase(VppTestCase):
             self.sleep(interval)
         self.assertEqual(actual, expected, description)
 
+    def wait_sync(self, command):
+        """Run a command that starts a synchronization and wait until it ends."""
+        self.vapi.cli("clear logging")
+        self.vapi.cli(command)
+        self.poll_for(
+            "synchronization with the kernel",
+            lambda: "End synchronization of SRv6 routes"
+            in self.vapi.cli("show logging"),
+            True,
+            timeout=10,
+        )
+
+    def resync(self):
+        """Resynchronize linux-nl with the kernel and wait until it ends."""
+        self.wait_sync("lcp nl resync")
+
     def route_lookup(self, prefix, exact=False):
         return self.vapi.api(
             self.vapi.papi.ip_route_lookup_v2,
@@ -866,6 +885,257 @@ class TestLinuxCPRoutes(TestLinuxCPNetNSBase):
 
 
 ISIS_PROTO = 0x83
+
+
+@unittest.skipIf(config.skip_netns_tests, "netns not available or disabled from cli")
+class TestLinuxCPTunnelNeighbors(TestLinuxCPNetNSBase):
+    """Linux CP neighbors of tunnels"""
+
+    tun = "htun"
+    peers = (("10.50.0.2", "2001:db8:50::2"), ("10.50.0.3", "2001:db8:50::3"))
+
+    def setUp(self):
+        super().setUp()
+        self.ns_run(
+            "sh",
+            "-c",
+            "echo 0 > /proc/sys/net/ipv6/conf/default/router_solicitations",
+        )
+        self.create_pg_interfaces(range(2))
+        for i in self.pg_interfaces:
+            i.admin_up()
+            i.config_ip4()
+            i.config_ip6()
+            i.resolve_arp()
+            i.resolve_ndp()
+        self.pg0.generate_remote_hosts(2)
+        self.pg0.configure_ipv4_neighbors()
+        self.routes = []
+        self.teardown_cli = []
+
+    def tearDown(self):
+        for prefix in self.routes:
+            family = "-6" if ":" in prefix else "-4"
+            self.ns_ip(family, "route", "del", prefix)
+            self.poll_for(f"{prefix} not in VPP", lambda: self.in_vpp(prefix), False)
+        for cmd in reversed(self.teardown_cli):
+            self.vapi.cli(cmd)
+        for i in self.pg_interfaces:
+            i.unconfig_ip4()
+            i.unconfig_ip6()
+            i.admin_down()
+        super().tearDown()
+
+    def ns_run(self, *args):
+        cmd = ["ip", "netns", "exec", self.ns_name, *args]
+        return subprocess.run(cmd, capture_output=True, check=True, text=True).stdout
+
+    def ns_ip(self, *args):
+        return self.ns_run("ip", *args)
+
+    def in_vpp(self, prefix):
+        table = "ip6" if ":" in prefix else "ip"
+        return "lcp-rt refs:" in self.vapi.cli(f"show {table} fib {prefix}")
+
+    def add_route(self, prefix, peer):
+        self.ns_ip("route", "add", prefix, "via", peer)
+        self.routes.append(prefix)
+        self.poll_for(f"{prefix} in VPP", lambda: self.in_vpp(prefix), True)
+
+    def add_pair(self, tunnel, n_peers):
+        tunnel.admin_up()
+        self.wait_sync(
+            f"lcp create {tunnel.name} host-if {self.tun} netns {self.ns_name} tun"
+        )
+        self.teardown_cli.append(f"lcp delete {tunnel.name}")
+        for address in ("10.50.0.1/24", "2001:db8:50::1/64"):
+            self.vapi.cli(f"set interface ip address {tunnel.name} {address}")
+            self.teardown_cli.append(
+                f"set interface ip address del {tunnel.name} {address}"
+            )
+        self.poll_for(
+            "addresses in Linux",
+            lambda: "2001:db8:50::1/64" in self.ns_ip("addr", "show", "dev", self.tun),
+            True,
+        )
+        for i, (peer4, peer6) in enumerate(self.peers[:n_peers]):
+            self.add_route(f"10.60.{i}.0/24", peer4)
+            self.add_route(f"2001:db8:60:{i + 1}::/64", peer6)
+
+    def linux_neighbors(self):
+        out = self.ns_ip("neigh", "show", "nud", "noarp", "dev", self.tun)
+        return {line.split()[0] for line in out.splitlines()}
+
+    def vpp_neighbors(self, tunnel):
+        return [
+            str(n.neighbor.ip_address)
+            for af in (socket.AF_INET, socket.AF_INET6)
+            for n in self.vapi.ip_neighbor_dump(
+                sw_if_index=tunnel.sw_if_index, af=int(af == socket.AF_INET6)
+            )
+        ]
+
+    def ping(self, ip):
+        subprocess.run(
+            ["ip", "netns", "exec", self.ns_name, "ping", "-c1", "-W0.1", ip],
+            capture_output=True,
+        )
+
+    def verify_forwarded(self, verify_outer, i, L3, dst):
+        src = self.pg1.remote_ip6 if L3 is IPv6 else self.pg1.remote_ip4
+        p = (
+            Ether(src=self.pg1.remote_mac, dst=self.pg1.local_mac)
+            / L3(src=src, dst=dst)
+            / UDP(sport=1000, dport=2000)
+            / Raw(b"\xa5" * 64)
+        )
+        for rx in self.send_and_expect(self.pg1, [p] * 3, self.pg0):
+            inner = verify_outer(rx, i)
+            self.assertEqual(inner[L3].src, src)
+            self.assertEqual(inner[L3].dst, dst)
+
+    def verify_from_linux(self, verify_outer, L3, dst):
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+        self.ping(dst)
+        rx = self.pg0.get_capture(1, timeout=1)[0]
+        self.assertEqual(verify_outer(rx, 0)[L3].dst, dst)
+
+    def verify_traffic(self, verify_outer, n_peers, p2p):
+        for i, (peer4, peer6) in enumerate(self.peers[:n_peers]):
+            for L3, peer, routed in (
+                (IP, peer4, f"10.60.{i}.5"),
+                (IPv6, peer6, f"2001:db8:60:{i + 1}::5"),
+            ):
+                with self.subTest(af=L3.__name__, to="routed", peer=i):
+                    self.verify_forwarded(verify_outer, i, L3, routed)
+                if not p2p:
+                    continue
+                with self.subTest(af=L3.__name__, to="connected"):
+                    self.verify_forwarded(verify_outer, i, L3, peer)
+                with self.subTest(af=L3.__name__, to="from Linux"):
+                    self.verify_from_linux(verify_outer, L3, peer)
+
+    def _test_resync(self, tunnel, verify_outer, n_peers=1, p2p=True):
+        self.verify_traffic(verify_outer, n_peers, p2p)
+
+        peers = self.peers[:n_peers]
+        for ip in [ip for pair in peers for ip in pair]:
+            self.ping(ip)
+        neighbors = {"0.0.0.0"} | {peer6 for _, peer6 in peers}
+        self.assertLessEqual(neighbors, self.linux_neighbors())
+
+        self.resync()
+        with self.subTest("neighbors after a resync"):
+            self.assertEqual([], self.vpp_neighbors(tunnel))
+        self.verify_traffic(verify_outer, n_peers, p2p)
+
+        for ip in neighbors:
+            self.ns_ip("neigh", "del", ip, "dev", self.tun)
+        self.sleep(0.5)
+        with self.subTest("neighbors deleted from Linux"):
+            self.verify_traffic(verify_outer, n_peers, p2p)
+
+    def test_gre(self):
+        """A resync keeps the adjacencies of a GRE tunnel"""
+        tunnel = VppGreInterface(
+            self, self.pg0.local_ip4, self.pg0.remote_ip4
+        ).add_vpp_config()
+        self.add_pair(tunnel, 1)
+
+        def verify_outer(rx, _):
+            self.assertEqual(rx[IP].dst, self.pg0.remote_ip4)
+            return rx[GRE].payload
+
+        self._test_resync(tunnel, verify_outer)
+
+    def test_gre_over_ip6(self):
+        """A resync keeps the adjacencies of a GRE tunnel over IPv6"""
+        tunnel = VppGreInterface(
+            self, self.pg0.local_ip6, self.pg0.remote_ip6
+        ).add_vpp_config()
+        self.add_pair(tunnel, 1)
+
+        def verify_outer(rx, _):
+            self.assertEqual(rx[IPv6].dst, self.pg0.remote_ip6)
+            return rx[GRE].payload
+
+        self._test_resync(tunnel, verify_outer)
+
+    def test_mgre(self):
+        """A resync keeps the adjacencies of a multipoint GRE tunnel"""
+        tunnel = VppGreInterface(
+            self,
+            self.pg0.local_ip4,
+            "0.0.0.0",
+            mode=VppEnum.vl_api_tunnel_mode_t.TUNNEL_API_MODE_MP,
+        ).add_vpp_config()
+        for host, peers in zip(self.pg0.remote_hosts, self.peers):
+            for ip in peers:
+                VppTeib(self, tunnel, ip, host.ip4).add_vpp_config()
+        self.add_pair(tunnel, 2)
+
+        def verify_outer(rx, i):
+            self.assertEqual(rx[IP].dst, self.pg0.remote_hosts[i].ip4)
+            return rx[GRE].payload
+
+        self._test_resync(tunnel, verify_outer, n_peers=2, p2p=False)
+
+    def test_ipip(self):
+        """A resync keeps the adjacencies of an IPIP tunnel"""
+        tunnel = VppIpIpTunInterface(
+            self, self.pg0, self.pg0.local_ip4, self.pg0.remote_ip4
+        ).add_vpp_config()
+        self.add_pair(tunnel, 1)
+
+        def verify_outer(rx, _):
+            self.assertEqual(rx[IP].dst, self.pg0.remote_ip4)
+            return rx[IP].payload
+
+        self._test_resync(tunnel, verify_outer)
+
+    def test_vpp_neighbor(self):
+        """A resync keeps the neighbor that VPP has on a tunnel"""
+        tunnel = VppIpIpTunInterface(
+            self, self.pg0, self.pg0.local_ip4, self.pg0.remote_ip4
+        ).add_vpp_config()
+        self.add_pair(tunnel, 1)
+        neighbor = VppNeighbor(
+            self,
+            tunnel.sw_if_index,
+            "02:00:00:00:00:01",
+            "2001:db8:50::9",
+            is_static=True,
+        ).add_vpp_config()
+        self.resync()
+        self.assertTrue(neighbor.query_vpp_config())
+
+    @unittest.skipIf(
+        "wireguard" in config.excluded_plugins, "Exclude Wireguard plugin tests"
+    )
+    def test_wireguard(self):
+        """A resync keeps the adjacencies of a Wireguard tunnel"""
+        tunnel = VppWgInterface(self, self.pg0.local_ip4, 12323).add_vpp_config()
+        self.add_pair(tunnel, 1)
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+        peer = VppWgPeer(
+            self,
+            tunnel,
+            self.pg0.remote_ip4,
+            12324,
+            ["10.50.0.0/24", "10.60.0.0/16", "2001:db8:50::/64", "2001:db8:60::/48"],
+        ).add_vpp_config()
+        init = self.pg0.get_capture(1, timeout=2)[0]
+        response = peer.consume_init(init, self.pg0)
+        keepalive = self.send_and_expect(self.pg0, [response], self.pg0)[0]
+        self.assertEqual(0, len(peer.decrypt_transport(keepalive)))
+
+        def verify_outer(rx, _):
+            inner = peer.decrypt_transport(rx)
+            return (IPv6 if inner[0] >> 4 == 6 else IP)(inner)
+
+        self._test_resync(tunnel, verify_outer, p2p=False)
 
 
 @unittest.skipIf("linux-cp" in config.excluded_plugins, "Exclude linux-cp plugin tests")
@@ -2158,18 +2428,6 @@ class TestLinuxCPSRv6(TestLinuxCPSRv6Base):
             r"FIB repairs: (\d+) SRv6 paths added, (\d+) exclusive paths removed", out
         )
         return tuple(int(n) for n in m.groups()) if m else out
-
-    def resync(self):
-        """Resynchronize linux-nl with the kernel and wait until it ends."""
-
-        def n_ends():
-            return self.vapi.cli("show logging").count(
-                "End synchronization of SRv6 routes"
-            )
-
-        before = n_ends()
-        self.vapi.cli("lcp nl resync")
-        self.poll_for("resync", n_ends, before + 1, timeout=10)
 
     def test_srv6_resync_keeps_fib(self):
         """A resync keeps the SRv6 paths in the FIB without repairs"""
