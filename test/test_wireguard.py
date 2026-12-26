@@ -2171,6 +2171,110 @@ class TestWg(VppTestCase):
         wg0.remove_vpp_config()
         wg1.remove_vpp_config()
 
+    def _test_wg_peer_without_session_tmpl(self, is_async, is_ip6):
+        self.vapi.wg_set_async_mode(is_async)
+        port = 12323
+        NUM_PKTS = 32
+
+        if is_ip6:
+            wg0 = VppWgInterface(self, self.pg1.local_ip6, port).add_vpp_config()
+            wg0.admin_up()
+            wg0.config_ip6()
+        else:
+            wg0 = VppWgInterface(self, self.pg1.local_ip4, port).add_vpp_config()
+            wg0.admin_up()
+            wg0.config_ip4()
+
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+
+        self.pg1.generate_remote_hosts(2)
+        if is_ip6:
+            self.pg1.configure_ipv6_neighbors()
+            ip, plen, src = IPv6, 112, self.pg0.remote_ip6
+            endpoints = [h.ip6 for h in self.pg1.remote_hosts]
+            networks, hosts = ["1::3:0", "1::4:0"], ["1::3:1", "1::4:1"]
+            kp_error, base_kp_err = self.kp6_error, self.base_kp6_err
+        else:
+            self.pg1.configure_ipv4_neighbors()
+            ip, plen, src = IP, 24, self.pg0.remote_ip4
+            endpoints = [h.ip4 for h in self.pg1.remote_hosts]
+            networks, hosts = ["10.11.3.0", "10.11.4.0"], ["10.11.3.1", "10.11.4.1"]
+            kp_error, base_kp_err = self.kp4_error, self.base_kp4_err
+
+        peers = []
+        routes = []
+        for i in range(2):
+            peers.append(
+                VppWgPeer(
+                    self,
+                    wg0,
+                    endpoints[i],
+                    port + 1 + i,
+                    ["%s/%d" % (networks[i], plen)],
+                ).add_vpp_config()
+            )
+            routes.append(
+                VppIpRoute(
+                    self, networks[i], plen, [VppRoutePath(hosts[i], wg0.sw_if_index)]
+                ).add_vpp_config()
+            )
+
+        rxs = self.pg1.get_capture(2, timeout=2)
+        init = [rx for rx in rxs if rx[ip].dst == endpoints[0]]
+        self.assertEqual(1, len(init))
+        resp = peers[0].consume_init(init[0], self.pg1, is_ip6=is_ip6)
+        rxs = self.send_and_expect(
+            self.pg1,
+            [resp],
+            self.pg1,
+            filter_out_fn=filter_out_misc_and_handshake_init,
+        )
+        self.assertEqual(0, len(peers[0].decrypt_transport(rxs[0], is_ip6=is_ip6)))
+
+        pkts = [
+            Ether(dst=self.pg0.local_mac, src=self.pg0.remote_mac)
+            / ip(src=src, dst=host)
+            / UDP(sport=555, dport=556)
+            / Raw(b"\x00" * 80)
+            for host in hosts
+        ]
+        rxs = self.send_and_expect(
+            self.pg0,
+            pkts * NUM_PKTS,
+            self.pg1,
+            n_rx=NUM_PKTS,
+            filter_out_fn=filter_out_misc_and_handshake_init,
+        )
+        peers[0].validate_encapped(
+            rxs, pkts[0], is_tunnel_ip6=is_ip6, is_transport_ip6=is_ip6
+        )
+        self.assertEqual(
+            base_kp_err + NUM_PKTS, self.statistics.get_err_counter(kp_error)
+        )
+
+        for r in routes:
+            r.remove_vpp_config()
+        for p in peers:
+            p.remove_vpp_config()
+        wg0.remove_vpp_config()
+
+    def test_wg_peer_without_session_v4_sync(self):
+        """Peer without a session next to a peer with one (v4, sync)"""
+        self._test_wg_peer_without_session_tmpl(is_async=False, is_ip6=False)
+
+    def test_wg_peer_without_session_v4_async(self):
+        """Peer without a session next to a peer with one (v4, async)"""
+        self._test_wg_peer_without_session_tmpl(is_async=True, is_ip6=False)
+
+    def test_wg_peer_without_session_v6_sync(self):
+        """Peer without a session next to a peer with one (v6, sync)"""
+        self._test_wg_peer_without_session_tmpl(is_async=False, is_ip6=True)
+
+    def test_wg_peer_without_session_v6_async(self):
+        """Peer without a session next to a peer with one (v6, async)"""
+        self._test_wg_peer_without_session_tmpl(is_async=True, is_ip6=True)
+
     def test_wg_multi_interface(self):
         """Multi-tunnel on the same port"""
         port = 12500
