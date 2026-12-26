@@ -47,7 +47,7 @@ start_timer (wg_peer_t * peer, u32 timer_id, u32 interval_ticks)
 
 typedef struct
 {
-  u32 peer_idx;
+  wg_peer_ref_t peer;
   u32 timer_id;
   u32 interval_ticks;
 
@@ -57,7 +57,11 @@ static void *
 start_timer_thread_fn (void *arg)
 {
   wg_timers_args *a = arg;
-  wg_peer_t *peer = wg_peer_get (a->peer_idx);
+  wg_peer_t *peer = wg_peer_get_by_ref (&a->peer);
+
+  if (NULL == peer)
+    return 0;
+
   start_timer (peer, a->timer_id, a->interval_ticks);
   return 0;
 }
@@ -65,12 +69,12 @@ start_timer_thread_fn (void *arg)
 static_always_inline void
 start_timer_from_mt (u32 peer_idx, u32 timer_id, u32 interval_ticks)
 {
+  wg_peer_t *peer = wg_peer_get (peer_idx);
   wg_timers_args a = {
-    .peer_idx = peer_idx,
+    .peer = wg_peer_get_ref (peer),
     .timer_id = timer_id,
     .interval_ticks = interval_ticks,
   };
-  wg_peer_t *peer = wg_peer_get (peer_idx);
   if (PREDICT_FALSE (!peer->timers_dispatched[timer_id]))
     if (!clib_atomic_cmp_and_swap (&peer->timers_dispatched[timer_id], 0, 1))
       vlib_rpc_call_main_thread (start_timer_thread_fn, (u8 *) &a, sizeof (a));

@@ -216,7 +216,7 @@ wg_send_handshake (vlib_main_t * vm, wg_peer_t * peer, bool is_retry)
 
 typedef struct
 {
-  u32 peer_idx;
+  wg_peer_ref_t peer;
   bool is_retry;
 } wg_send_args_t;
 
@@ -226,8 +226,11 @@ wg_send_handshake_thread_fn (void *arg)
   wg_send_args_t *a = arg;
 
   wg_main_t *wmp = &wg_main;
-  wg_peer_t *peer = wg_peer_get (a->peer_idx);
+  wg_peer_t *peer = wg_peer_get_by_ref (&a->peer);
   bool handshake;
+
+  if (NULL == peer)
+    return 0;
 
   wg_send_handshake (wmp->vlib_main, peer, a->is_retry);
   handshake = false;
@@ -238,12 +241,11 @@ wg_send_handshake_thread_fn (void *arg)
 void
 wg_send_handshake_from_mt (u32 peer_idx, bool is_retry)
 {
+  wg_peer_t *peer = wg_peer_get (peer_idx);
   wg_send_args_t a = {
-    .peer_idx = peer_idx,
+    .peer = wg_peer_get_ref (peer),
     .is_retry = is_retry,
   };
-
-  wg_peer_t *peer = wg_peer_get (peer_idx);
 
   bool handshake =
     __atomic_load_n (&peer->handshake_is_sent, __ATOMIC_ACQUIRE);

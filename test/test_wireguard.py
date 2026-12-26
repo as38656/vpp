@@ -44,7 +44,7 @@ from vpp_object import VppObject
 from vpp_papi import VppEnum
 from asfframework import tag_run_solo, tag_fixme_vpp_debug
 from framework import VppTestCase
-from re import compile, search
+from re import compile, findall, search
 import unittest
 
 """ TestWg is a subclass of  VPPTestCase classes.
@@ -3533,5 +3533,429 @@ class TestWgPeerTable(VppTestCase):
 
 class TestWgPeerTableHandoff(TestWgPeerTable):
     """Wireguard peer table Test Case in multi worker setup"""
+
+    vpp_worker_count = 2
+
+
+class WgCustomer:
+    def __init__(self, test, index):
+        self.test = test
+        self.index = index
+        self.is_outer_ip6 = index % 2 == 1
+        self.host = test.pg1.remote_hosts[index]
+        self.inner_ip4 = "10.11.%d.2" % index
+        self.inner_ip6 = "2001:db8:%x::2" % (0x1100 + index)
+        self.allowed_ips = [
+            "10.11.%d.0/24" % index,
+            "2001:db8:%x::/64" % (0x1100 + index),
+        ]
+        src = test.pg1.local_ip6 if self.is_outer_ip6 else test.pg1.local_ip4
+        self.itf = VppWgInterface(test, src, test.port).add_vpp_config()
+        self.itf.admin_up()
+        self.itf.config_ip4()
+        self.itf.config_ip6()
+        self.peer = self.new_peer()
+        self.peer.add_vpp_config()
+        self.routes = self.new_routes()
+        self.add_routes()
+
+    def endpoint_of(self, host):
+        return host.ip6 if self.is_outer_ip6 else host.ip4
+
+    def new_peer(self):
+        return VppWgPeer(
+            self.test,
+            self.itf,
+            self.endpoint_of(self.host),
+            self.test.port + 1 + self.index,
+            list(self.allowed_ips),
+            persistent_keepalive=0,
+        )
+
+    def new_routes(self):
+        return [
+            VppIpRoute(
+                self.test,
+                "10.11.%d.0" % self.index,
+                24,
+                [VppRoutePath(self.inner_ip4, self.itf.sw_if_index)],
+            ),
+            VppIpRoute(
+                self.test,
+                "2001:db8:%x::" % (0x1100 + self.index),
+                64,
+                [VppRoutePath(self.inner_ip6, self.itf.sw_if_index)],
+            ),
+        ]
+
+    def add_routes(self):
+        for r in self.routes:
+            r.add_vpp_config()
+
+    def remove_routes(self):
+        for r in self.routes:
+            r.remove_vpp_config()
+
+    def adjacencies(self):
+        out = self.test.vapi.cli("show adj nbr %s" % self.itf.name)
+        return {int(ai) for ai in findall(r"\[@(\d+)\]", out)}
+
+    def replace_peer(self):
+        self.peer.remove_vpp_config()
+        self.peer = self.new_peer()
+        self.peer.add_vpp_config()
+
+    def connect(self):
+        self.counter = 0
+        self.peer.noise_reset()
+        init = self.peer.mk_handshake(self.test.pg1, is_ip6=self.is_outer_ip6)
+        rxs = self.test.send_and_expect(
+            self.test.pg1,
+            [init],
+            self.test.pg1,
+            filter_out_fn=filter_out_misc_and_handshake_init,
+        )
+        self.peer.consume_response(rxs[0], is_ip6=self.is_outer_ip6)
+        self.verify_from_tunnel()
+
+    def mk_encapped(self, inner):
+        p = (
+            self.peer.mk_tunnel_header(self.test.pg1, self.is_outer_ip6)
+            / Wireguard(message_type=4, reserved_zero=0)
+            / WireguardTransport(
+                receiver_index=self.peer.sender,
+                counter=self.counter,
+                encrypted_encapsulated_packet=self.peer.encrypt_transport(inner),
+            )
+        )
+        self.counter += 1
+        return p
+
+    def verify_from_tunnel(self):
+        pg0 = self.test.pg0
+        payload = UDP(sport=222, dport=223) / Raw(b"\x00" * 32)
+        for inner in (
+            IP(src=self.inner_ip4, dst=pg0.remote_ip4, ttl=20) / payload,
+            IPv6(src=self.inner_ip6, dst=pg0.remote_ip6, hlim=20) / payload,
+        ):
+            txs = [self.mk_encapped(inner) for _ in range(self.test.n_packets)]
+            rxs = self.test.send_and_expect(
+                self.test.pg1, txs, pg0, worker=self.test.worker_of(self.index)
+            )
+            for rx in rxs:
+                self.test.assertEqual(rx[inner.__class__].src, inner.src)
+
+    def packets_to_tunnel(self):
+        pg0 = self.test.pg0
+        ether = Ether(dst=pg0.local_mac, src=pg0.remote_mac)
+        payload = UDP(sport=555, dport=556) / Raw(b"\x00" * 32)
+        return [
+            ether / IP(src=pg0.remote_ip4, dst=self.inner_ip4) / payload,
+            ether / IPv6(src=pg0.remote_ip6, dst=self.inner_ip6) / payload,
+        ]
+
+    def verify_to_tunnel(self):
+        for tx in self.packets_to_tunnel():
+            rxs = self.test.send_and_expect(
+                self.test.pg0,
+                tx * self.test.n_packets,
+                self.test.pg1,
+                worker=self.test.worker_of(self.index + 1),
+                filter_out_fn=filter_out_misc_and_handshake_init,
+            )
+            self.peer.validate_encapped(
+                rxs,
+                tx,
+                is_tunnel_ip6=self.is_outer_ip6,
+                is_transport_ip6=IPv6 in tx,
+            )
+
+    def verify(self):
+        self.verify_from_tunnel()
+        self.verify_to_tunnel()
+
+
+@unittest.skipIf(
+    "wireguard" in config.excluded_plugins, "Exclude Wireguard plugin tests"
+)
+@tag_run_solo
+class TestWgPeerUpdate(VppTestCase):
+    """Wireguard peer update Test Case"""
+
+    port = 12323
+    n_customers = 8
+    n_packets = 5
+
+    def setUp(self):
+        super(TestWgPeerUpdate, self).setUp()
+
+        self.create_pg_interfaces(range(2))
+        for i in self.pg_interfaces:
+            i.admin_up()
+            i.config_ip4()
+            i.config_ip6()
+            i.resolve_arp()
+            i.resolve_ndp()
+        self.pg1.generate_remote_hosts(self.n_customers + 1)
+        self.pg1.configure_ipv4_neighbors()
+        self.pg1.configure_ipv6_neighbors()
+
+        self.customers = [WgCustomer(self, i) for i in range(self.n_customers)]
+        for c in self.customers:
+            c.connect()
+            c.verify()
+
+    def tearDown(self):
+        for i in self.pg_interfaces:
+            i.unconfig_ip4()
+            i.unconfig_ip6()
+            i.admin_down()
+        super(TestWgPeerUpdate, self).tearDown()
+
+    def worker_of(self, index):
+        n_workers = self.get_vpp_worker_count()
+        return index % n_workers if n_workers else None
+
+    def swap_adjacencies(self):
+        before = [c.adjacencies() for c in self.customers]
+        for c in self.customers:
+            c.remove_routes()
+        for c in self.customers:
+            c.add_routes()
+        after = [c.adjacencies() for c in self.customers]
+        for i in range(self.n_customers):
+            others = set().union(*(after[:i] + after[i + 1 :]))
+            self.assertTrue(before[i] & others)
+
+    def verify_others(self, changed):
+        for c in self.customers:
+            if c is not changed:
+                c.verify()
+
+    def test_swap_adjacencies(self):
+        """Routes of all the customers come back in another order"""
+        self.swap_adjacencies()
+        for c in self.customers:
+            c.verify()
+
+    def test_change_key(self):
+        """Change the key of a peer"""
+        self.swap_adjacencies()
+        changed = self.customers[0]
+        changed.replace_peer()
+        self.verify_others(changed)
+        changed.connect()
+        changed.verify()
+        self.verify_others(changed)
+
+    def test_change_all_keys(self):
+        """Change the keys of all the peers in turn"""
+        self.swap_adjacencies()
+        for changed in self.customers:
+            changed.replace_peer()
+            changed.connect()
+            changed.verify()
+            self.verify_others(changed)
+
+    def test_change_allowed_ips(self):
+        """Change the allowed IPs of a peer"""
+        self.swap_adjacencies()
+        changed = self.customers[0]
+        changed.allowed_ips.append("10.12.0.0/24")
+        changed.replace_peer()
+        self.verify_others(changed)
+        changed.allowed_ips.pop()
+        changed.replace_peer()
+        self.verify_others(changed)
+        changed.connect()
+        changed.verify()
+
+    def test_remove_and_add(self):
+        """Remove a customer and add another one"""
+        self.swap_adjacencies()
+        removed = self.customers.pop(0)
+        removed.remove_routes()
+        removed.peer.remove_vpp_config()
+        self.verify_others(None)
+        removed.itf.remove_vpp_config()
+        self.verify_others(None)
+
+        added = WgCustomer(self, removed.index)
+        self.customers.append(added)
+        self.verify_others(added)
+        added.connect()
+        added.verify()
+        self.verify_others(added)
+
+    def test_remove_interface(self):
+        """Remove an interface that shares its port with others"""
+        removed = self.customers.pop(2)
+        removed.remove_routes()
+        removed.peer.remove_vpp_config()
+        removed.itf.remove_vpp_config()
+        for c in self.customers:
+            c.connect()
+            c.verify()
+
+    def test_add_peer_to_reused_index(self):
+        """Add a peer to an interface that has the index of a removed one"""
+        removed = self.customers.pop(0)
+        removed.remove_routes()
+        removed.peer.remove_vpp_config()
+        removed.itf.remove_vpp_config()
+        loopback = self.create_loopback_interfaces(1)[0]
+        self.assertEqual(loopback.sw_if_index, removed.itf.sw_if_index)
+        added = VppWgInterface(self, self.pg1.local_ip4, self.port).add_vpp_config()
+
+        peer = removed.new_peer()
+        with self.vapi.assert_negative_api_retval():
+            peer.add_vpp_config()
+        added.remove_vpp_config()
+        self.verify_others(removed)
+
+    def test_change_endpoint(self):
+        """Change the endpoint of a peer"""
+        self.swap_adjacencies()
+        changed = self.customers[0]
+        host = self.pg1.remote_hosts[self.n_customers]
+        changed.peer.change_endpoint(changed.endpoint_of(host), self.port + 100)
+        changed.connect()
+        changed.verify()
+        self.verify_others(changed)
+
+    def test_admin_down_up(self):
+        """Set the interface of a peer down and up"""
+        self.swap_adjacencies()
+        changed = self.customers[0]
+        changed.itf.admin_down()
+        self.verify_others(changed)
+        changed.itf.admin_up()
+        self.verify_others(changed)
+        changed.connect()
+        changed.verify()
+
+    def test_next_hop_without_peer(self):
+        """Next hop that no peer allows"""
+        first, second = self.customers[:2]
+        freed = second.adjacencies()
+        second.remove_routes()
+        dst = "10.13.0.0"
+        VppIpRoute(
+            self, dst, 24, [VppRoutePath("10.13.0.1", first.itf.sw_if_index)]
+        ).add_vpp_config()
+        VppIpRoute(
+            self,
+            "2001:db8:13::",
+            64,
+            [VppRoutePath("2001:db8:13::1", first.itf.sw_if_index)],
+        ).add_vpp_config()
+        self.assertTrue(freed & first.adjacencies())
+        payload = UDP(sport=555, dport=556) / Raw(b"\x00" * 32)
+        ether = Ether(dst=self.pg0.local_mac, src=self.pg0.remote_mac)
+        txs = [
+            ether / IP(src=self.pg0.remote_ip4, dst="10.13.0.2") / payload,
+            ether / IPv6(src=self.pg0.remote_ip6, dst="2001:db8:13::2") / payload,
+        ]
+        base = {
+            err: self.statistics.get_err_counter(err)
+            for err in (
+                "/err/wg4-output-tun/Peer error",
+                "/err/wg6-output-tun/Peer error",
+            )
+        }
+        self.send_and_assert_no_replies(self.pg0, txs, timeout=0.5)
+        for err, count in base.items():
+            self.assertEqual(self.statistics.get_err_counter(err), count + 1)
+
+    def test_replace_overlapping_peer(self):
+        """Add the new peer of an interface before the old one is removed"""
+        changed = self.customers[0]
+        old = changed.peer
+        changed.peer = changed.new_peer()
+        changed.peer.add_vpp_config()
+        old.remove_vpp_config()
+        changed.connect()
+        changed.verify()
+        self.verify_others(changed)
+
+    def test_remove_overlapping_peer(self):
+        """Remove one of two peers of an interface with the same allowed IPs"""
+        changed = self.customers[0]
+        extra = changed.new_peer()
+        extra.change_endpoint(
+            changed.endpoint_of(self.pg1.remote_hosts[self.n_customers]),
+            self.port + 100,
+        )
+        extra.add_vpp_config()
+        extra.remove_vpp_config()
+        changed.verify()
+        self.verify_others(changed)
+
+    def exec_in_a_row(self, commands):
+        path = os.path.join(self.tempdir, "commands.txt")
+        with open(path, "w") as f:
+            f.write("\n".join(commands) + "\n")
+        self.logger.info(self.vapi.cli("exec %s" % path))
+        for intf, worker in self._pcaps:
+            intf.wait_for_pg_stop()
+            self.vapi.cli("packet-generator delete %s" % intf.get_cap_name(worker))
+        self._pcaps.clear()
+
+    def test_remove_while_sending(self):
+        """Remove a peer right after it starts to send"""
+        removed = self.customers.pop(0)
+        removed.replace_peer()
+        removed.connect()
+        self.sleep(2 * HANDSHAKE_JITTER)
+
+        self.pg0.add_stream(removed.packets_to_tunnel(), worker=self.worker_of(1))
+        self.pg_enable_capture(self.pg_interfaces)
+        self.exec_in_a_row(
+            [
+                "packet-generator enable",
+                "wireguard peer remove %d" % removed.peer.index,
+            ]
+        )
+        self.verify_others(removed)
+
+    def test_replace_while_roaming(self):
+        """Replace a peer right after its endpoint changes"""
+        changed = self.customers[0]
+        changed.replace_peer()
+        changed.connect()
+        host = self.pg1.remote_hosts[self.n_customers]
+        old = changed.peer
+        old.change_endpoint(changed.endpoint_of(host), self.port + 100)
+        inner = (
+            IP(src=changed.inner_ip4, dst=self.pg0.remote_ip4)
+            / UDP(sport=222, dport=223)
+            / Raw(b"\x00" * 32)
+        )
+        self.pg1.add_stream(
+            [changed.mk_encapped(inner)], worker=self.worker_of(changed.index)
+        )
+        self.pg_enable_capture(self.pg_interfaces)
+
+        new = changed.new_peer()
+        self.exec_in_a_row(
+            [
+                "packet-generator enable",
+                "wireguard peer remove %d" % old.index,
+                "wireguard peer add %s public-key %s endpoint %s dst-port %d %s"
+                % (
+                    changed.itf.name,
+                    base64.b64encode(new.public_key_bytes()).decode(),
+                    new.endpoint,
+                    new.port,
+                    " ".join("allowed-ip %s" % ip for ip in new.allowed_ips),
+                ),
+            ]
+        )
+        self.assertTrue(new.query_vpp_config())
+        self.verify_others(changed)
+
+
+class TestWgPeerUpdateHandoff(TestWgPeerUpdate):
+    """Wireguard peer update Test Case in multi worker setup"""
 
     vpp_worker_count = 2

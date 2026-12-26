@@ -351,7 +351,7 @@ wg_if_delete (u32 sw_if_index)
     {
       if (*ii == wgii)
 	{
-	  vec_del1 (ifs, ifs - ii);
+	  vec_del1 (ifs, ii - ifs);
 	  break;
 	}
     }
@@ -365,6 +365,7 @@ wg_if_delete (u32 sw_if_index)
 
   vnet_reset_interface_l3_output_node (vnm->vlib_main, sw_if_index);
   vnet_delete_hw_interface (vnm, hw->hw_if_index);
+  wg_if_index_by_sw_if_index[sw_if_index] = INDEX_INVALID;
   pool_put_index (noise_local_pool, wg_if->local_idx);
   pool_put (wg_if_pool, wg_if);
 
