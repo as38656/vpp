@@ -10,7 +10,7 @@ from hashlib import blake2s
 from config import config
 from scapy.packet import Raw
 from scapy.layers.l2 import Ether
-from scapy.layers.inet import IP, UDP
+from scapy.layers.inet import IP, TCP, UDP
 from scapy.layers.inet6 import IPv6
 from scapy.layers.vxlan import VXLAN
 from scapy.contrib.wireguard import (
@@ -1518,6 +1518,114 @@ class TestWg(VppTestCase):
             route.remove_vpp_config()
         peer.remove_vpp_config()
         wg0.remove_vpp_config()
+
+    def _test_wg_output_mss_clamp_tmpl(self, is_ip6):
+        port = 12401
+        src = self.pg1.local_ip6 if is_ip6 else self.pg1.local_ip4
+        endpoint = self.pg1.remote_ip6 if is_ip6 else self.pg1.remote_ip4
+        both = VppEnum.vl_api_mss_clamp_dir_t.MSS_CLAMP_DIR_RX
+        both |= VppEnum.vl_api_mss_clamp_dir_t.MSS_CLAMP_DIR_TX
+
+        wg0 = VppWgInterface(self, src, port).add_vpp_config()
+        wg0.admin_up()
+        wg0.config_ip4()
+        wg0.config_ip6()
+        peer = VppWgPeer(
+            self, wg0, endpoint, port + 1, ["10.11.3.0/24", "2001:db8:3::/64"]
+        ).add_vpp_config()
+        routes = [
+            VppIpRoute(
+                self, "10.11.3.0", 24, [VppRoutePath("10.11.3.1", wg0.sw_if_index)]
+            ).add_vpp_config(),
+            VppIpRoute(
+                self,
+                "2001:db8:3::",
+                64,
+                [VppRoutePath("2001:db8:3::1", wg0.sw_if_index)],
+            ).add_vpp_config(),
+        ]
+        self.vapi.mss_clamp_enable_disable(
+            wg0.sw_if_index,
+            ipv4_mss=1288,
+            ipv6_mss=1268,
+            ipv4_direction=both,
+            ipv6_direction=both,
+        )
+        policer = VppPolicer(self, "wg-mss", 1000000, 0, 1000000, 0).add_vpp_config()
+        policer.apply_vpp_config(wg0.sw_if_index, Dir.TX, True)
+
+        # complete the handshake
+        rx = self.send_and_expect(
+            self.pg1,
+            [peer.mk_handshake(self.pg1, is_ip6)],
+            self.pg1,
+            filter_out_fn=filter_out_misc_and_handshake_init,
+        )
+        peer.consume_response(rx[0], is_ip6)
+
+        def syn(ip, mss):
+            return ip / TCP(sport=555, dport=556, flags="S", options=[("MSS", mss)])
+
+        def from_peer(counter, p):
+            return (
+                peer.mk_tunnel_header(self.pg1, is_ip6)
+                / Wireguard(message_type=4, reserved_zero=0)
+                / WireguardTransport(
+                    receiver_index=peer.sender,
+                    counter=counter,
+                    encrypted_encapsulated_packet=peer.encrypt_transport(p),
+                )
+            )
+
+        def verify(rx, mss):
+            self.assertEqual(rx[TCP].options[0], ("MSS", mss))
+            self.assert_checksum_valid(rx, "TCP")
+
+        # from the peer
+        to4 = IP(src="10.11.3.2", dst=self.pg0.remote_ip4)
+        to6 = IPv6(src="2001:db8:3::2", dst=self.pg0.remote_ip6)
+        pkts = [syn(to4, 1460), syn(to4, 1200), syn(to6, 1440), syn(to6, 1200)]
+        for i, (p, mss) in enumerate(zip(pkts, [1288, 1200, 1268, 1200])):
+            rxs = self.send_and_expect(self.pg1, [from_peer(i, p)], self.pg0)
+            verify(rxs[0], mss)
+
+        # to the peer: VPP must change the MSS and count the packet in the
+        # policer before the encryption
+        ether = Ether(dst=self.pg0.local_mac, src=self.pg0.remote_mac)
+        from4 = IP(src=self.pg0.remote_ip4, dst="10.11.3.2")
+        from6 = IPv6(src=self.pg0.remote_ip6, dst="2001:db8:3::2")
+        for ip, layer, mss, max_mss in (
+            (from4, IP, 1460, 1288),
+            (from6, IPv6, 1440, 1268),
+        ):
+            for sent, expected in ((mss, max_mss), (1200, 1200)):
+                p = ether / syn(ip, sent)
+                rxs = self.send_and_expect(self.pg0, p * 65, self.pg1)
+                for rx in rxs:
+                    verify(layer(peer.decrypt_transport(rx, is_ip6)), expected)
+        self.assertEqual(policer.get_stats()["conform_packets"], 4 * 65)
+
+        policer.apply_vpp_config(wg0.sw_if_index, Dir.TX, False)
+        policer.remove_vpp_config()
+        self.vapi.mss_clamp_enable_disable(
+            wg0.sw_if_index,
+            ipv4_mss=0,
+            ipv6_mss=0,
+            ipv4_direction=0,
+            ipv6_direction=0,
+        )
+        for route in routes:
+            route.remove_vpp_config()
+        peer.remove_vpp_config()
+        wg0.remove_vpp_config()
+
+    def test_wg_output_mss_clamp_v4(self):
+        """Clamp the TCP MSS before wg encrypts the packets, over IPv4"""
+        self._test_wg_output_mss_clamp_tmpl(is_ip6=False)
+
+    def test_wg_output_mss_clamp_v6(self):
+        """Clamp the TCP MSS before wg encrypts the packets, over IPv6"""
+        self._test_wg_output_mss_clamp_tmpl(is_ip6=True)
 
     def test_wg_peer_v4o4(self):
         """Test v4o4"""
