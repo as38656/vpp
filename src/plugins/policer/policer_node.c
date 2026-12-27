@@ -410,11 +410,13 @@ VLIB_REGISTER_NODE (policer_l2_output_node) = {
 VNET_FEATURE_INIT (policer_ip4_output, static) = {
   .arc_name = "ip4-output",
   .node_name = "policer-output",
+  .runs_before = VNET_FEATURES ("wg4-output-tun"),
 };
 
 VNET_FEATURE_INIT (policer_ip6_output, static) = {
   .arc_name = "ip6-output",
   .node_name = "policer-output",
+  .runs_before = VNET_FEATURES ("wg6-output-tun"),
 };
 
 static char *policer_input_handoff_error_strings[] = { "congestion drop" };
