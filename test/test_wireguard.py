@@ -42,6 +42,7 @@ from vpp_l2 import VppBridgeDomain, VppBridgeDomainPort
 from vpp_vxlan_tunnel import VppVxlanTunnel
 from vpp_object import VppObject
 from vpp_papi import VppEnum
+from vpp_policer import Dir, VppPolicer
 from asfframework import tag_run_solo, tag_fixme_vpp_debug
 from framework import VppTestCase
 from re import compile, findall, search
@@ -1474,6 +1475,48 @@ class TestWg(VppTestCase):
 
         r1.remove_vpp_config()
         peer_1.remove_vpp_config()
+        wg0.remove_vpp_config()
+
+    def test_wg_output_policer(self):
+        """Police the packets before wg encrypts them"""
+
+        wg0 = VppWgInterface(self, self.pg1.local_ip4, 12399).add_vpp_config()
+        wg0.admin_up()
+        wg0.config_ip4()
+        wg0.config_ip6()
+        peer = VppWgPeer(
+            self, wg0, self.pg1.remote_ip4, 12400, ["10.11.3.0/24", "2001:db8:3::/64"]
+        ).add_vpp_config()
+        routes = [
+            VppIpRoute(
+                self, "10.11.3.0", 24, [VppRoutePath("10.11.3.1", wg0.sw_if_index)]
+            ).add_vpp_config(),
+            VppIpRoute(
+                self,
+                "2001:db8:3::",
+                64,
+                [VppRoutePath("2001:db8:3::1", wg0.sw_if_index)],
+            ).add_vpp_config(),
+        ]
+        policer = VppPolicer(self, "wg-output", 80, 0, 1000, 0).add_vpp_config()
+        policer.apply_vpp_config(wg0.sw_if_index, Dir.TX, True)
+
+        ether = Ether(dst=self.pg0.local_mac, src=self.pg0.remote_mac)
+        payload = UDP(sport=555, dport=556) / Raw(b"0" * 400)
+        ip4 = ether / IP(src=self.pg0.remote_ip4, dst="10.11.3.2") / payload
+        ip6 = ether / IPv6(src=self.pg0.remote_ip6, dst="2001:db8:3::2") / payload
+        self.send_and_assert_no_replies_ignoring_init(self.pg0, [ip4] * 5 + [ip6] * 5)
+
+        stats = policer.get_stats()
+        self.assertEqual(stats["conform_packets"] + stats["violate_packets"], 10)
+        self.assertGreater(stats["conform_packets"], 0)
+        self.assertGreater(stats["violate_packets"], 0)
+
+        policer.apply_vpp_config(wg0.sw_if_index, Dir.TX, False)
+        policer.remove_vpp_config()
+        for route in routes:
+            route.remove_vpp_config()
+        peer.remove_vpp_config()
         wg0.remove_vpp_config()
 
     def test_wg_peer_v4o4(self):
