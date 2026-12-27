@@ -1167,6 +1167,8 @@ struct malloc_state {
   binmap_t   treemap;
   size_t     dvsize;
   size_t     topsize;
+  size_t     binned_bytes;
+  size_t     binned_chunks;
   char*      least_addr;
   mchunkptr  dv;
   mchunkptr  top;
@@ -2090,24 +2092,16 @@ static struct dlmallinfo internal_mallinfo(mstate m) {
   if (!PREACTION(m)) {
     check_malloc_state(m);
     if (is_initialized(m)) {
-      size_t nfree = SIZE_T_ONE; /* top always free */
-      size_t mfree = m->topsize + TOP_FOOT_SIZE;
-      size_t sum = mfree;
-      msegmentptr s = &m->seg;
-      while (s != 0) {
-        mchunkptr q = align_as_chunk(s->base);
-        while (segment_holds(s, q) &&
-               q != m->top && q->head != FENCEPOST_HEAD) {
-          size_t sz = chunksize(q);
-          sum += sz;
-          if (!is_inuse(q)) {
-            mfree += sz;
-            ++nfree;
-          }
-          q = next_chunk(q);
-        }
-        s = s->next;
+      size_t nfree = SIZE_T_ONE + m->binned_chunks; /* top always free */
+      size_t mfree = m->topsize + TOP_FOOT_SIZE + m->binned_bytes;
+      size_t sum = 0;
+      msegmentptr s;
+      if (m->dvsize != 0) {
+        mfree += m->dvsize;
+        ++nfree;
       }
+      for (s = &m->seg; s != 0; s = s->next)
+        sum += s->size - align_offset(chunk2mem(s->base));
 
       nm.arena    = sum;
       nm.ordblks  = nfree;
@@ -2166,12 +2160,18 @@ static void internal_malloc_stats(mstate m) {
   compilers.
 */
 
+#define count_binned_chunk(M, S)\
+  ((M)->binned_bytes += (S), (M)->binned_chunks++)
+#define uncount_binned_chunk(M, S)\
+  ((M)->binned_bytes -= (S), (M)->binned_chunks--)
+
 /* Link a free chunk into a smallbin  */
 #define insert_small_chunk(M, P, S) {\
   bindex_t I  = small_index(S);\
   mchunkptr B = smallbin_at(M, I);\
   mchunkptr F = B;\
   assert(S >= MIN_CHUNK_SIZE);\
+  count_binned_chunk(M, S);\
   if (!smallmap_is_marked(M, I))\
     mark_smallmap(M, I);\
   else if (RTCHECK(ok_address(M, B->fd)))\
@@ -2193,6 +2193,7 @@ static void internal_malloc_stats(mstate m) {
   assert(P != B);\
   assert(P != F);\
   assert(chunksize(P) == small_index2size(I));\
+  uncount_binned_chunk(M, S);\
   if (RTCHECK(F == smallbin_at(M,I) || (ok_address(M, F) && F->bk == P))) { \
     if (B == F) {\
       clear_smallmap(M, I);\
@@ -2217,6 +2218,7 @@ static void internal_malloc_stats(mstate m) {
   assert(P != B);\
   assert(P != F);\
   assert(chunksize(P) == small_index2size(I));\
+  uncount_binned_chunk(M, small_index2size(I));\
   if (B == F) {\
     clear_smallmap(M, I);\
   }\
@@ -2248,6 +2250,7 @@ static void internal_malloc_stats(mstate m) {
 #define insert_large_chunk(M, X, S) {\
   tbinptr* H;\
   bindex_t I;\
+  count_binned_chunk(M, S);\
   compute_tree_index(S, I);\
   H = treebin_at(M, I);\
   X->index = I;\
@@ -2316,6 +2319,7 @@ static void internal_malloc_stats(mstate m) {
 #define unlink_large_chunk(M, X) {\
   tchunkptr XP = X->parent;\
   tchunkptr R;\
+  uncount_binned_chunk(M, chunksize(X));\
   if (X->bk != X) {\
     tchunkptr F = X->fd;\
     R = X->bk;\
@@ -2527,6 +2531,7 @@ static void reset_on_error(mstate m) {
   /* Reinitialize fields to forget about all memory */
   m->smallmap = m->treemap = 0;
   m->dvsize = m->topsize = 0;
+  m->binned_bytes = m->binned_chunks = 0;
   m->seg.base = 0;
   m->seg.size = 0;
   m->seg.next = 0;

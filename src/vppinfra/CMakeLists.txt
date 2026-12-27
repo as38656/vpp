@@ -286,6 +286,7 @@ if(VPP_BUILD_VPPINFRA_TESTS)
     fpool
     hash
     heap
+    heap_usage
     interrupt
     longjmp
     macros
